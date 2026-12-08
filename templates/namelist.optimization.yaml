@@ -167,6 +167,9 @@ strategy_options:
   HitBoundsIncrease: [1.0, 1.0]     # Multiplicative expansion of bounds when the best point sits at a boundary
   boundsRefine: null                 # Manual per-DV bound override [min, max] applied after initialization
   RandomRangeBounds: 0.5            # Fraction of the range used for random perturbation of initial LHS points
+                                    #   (also the box size of the random points that fill the batch up to points_per_step)
+  RandomFillAroundEach: false       # Fill points: false = all in one box around the best candidate;
+                                    #   true = split evenly between boxes around every acquisition pick (use with keep_best > 1)
   ToleranceNiche: 0.001             # Minimum distance between candidates to count as distinct (niche radius)
   applyCorrections: true            # Apply post-processing corrections to the surrogate predictions
   SwitchIterationsReduction: [null, null]  # [iter_start, iter_end]: reduce acquisition aggressiveness between these iterations

@@ -428,6 +428,7 @@ def acquire_next_points(
         RandomRangeBounds=strategy_options["RandomRangeBounds"],
         it_number=it_number,
         seed=seed,
+        fill_around_each=strategy_options.get("RandomFillAroundEach", False),  # .get: older namelists lack it
     )
 
     infoOptimization.append({"method": "cleanup", "info": storeInfo(x_opt, torch.Tensor([]), fun)})
@@ -660,7 +661,16 @@ def pointsOperation_random(
     RandomRangeBounds=0,
     it_number=1,
     seed=0,
+    fill_around_each=False,
 ):
+    """
+    Complete the candidate set up to best_points with random (LHS) points.
+    fill_around_each=False (default, original behaviour): all extra points are drawn in one box around the
+        top-ranked candidate.
+    fill_around_each=True: every candidate (acquisition pick) is a centre; the extra points are split evenly
+        between them (the top-ranked candidates get one more when it does not divide evenly). Each box is
+        RandomRangeBounds x each dimension's range, centred on the pick and clipped to the original bounds.
+    """
     evaluators = fun.evaluators
     stepSettings = fun.stepSettings
     randomSeed = seed + it_number
@@ -684,16 +694,37 @@ def pointsOperation_random(
         ib = 0  # Around the best, which is the first one since I have ordered them
 
         if (x_optRandom.shape[0] < best_points) and stepSettings["optimization_options"]["acquisition_options"]["ensure_new_points"]:
-            print(f"\n\t ~~~~ Completing set with {best_points-x_optRandom.shape[0]} extra points around ({RandomRangeBounds*100}%) the best predicted point")
-            draw_bounds, _, _ = SBOcorrections.factorBounds(
-                center=x_optRandom[ib],
-                bounds=fun.bounds,
-                BoundsReduction=RandomRangeBounds,
-                printYN=False,
-                bounds_lim=stepSettings["bounds_orig"],
-            )
+            n_fill = best_points - x_optRandom.shape[0]
+            if fill_around_each:
+                # One box per acquisition pick (candidates are ordered best first)
+                n_centers = x_optRandom.shape[0]
+                per_center, n_extra = divmod(n_fill, n_centers)
+                print(f"\n\t ~~~~ Completing set with {n_fill} extra points around ({RandomRangeBounds*100}%) each of the {n_centers} candidates ({per_center} each, +1 for the best {n_extra})")
+                new_opt_list = []
+                for ic in range(n_centers):
+                    k = per_center + (1 if ic < n_extra else 0)
+                    if k == 0:
+                        continue
+                    draw_bounds, _, _ = SBOcorrections.factorBounds(
+                        center=x_optRandom[ic],
+                        bounds=fun.bounds,
+                        BoundsReduction=RandomRangeBounds,
+                        printYN=False,
+                        bounds_lim=stepSettings["bounds_orig"],
+                    )
+                    new_opt_list.append(SAMPLINGtools.LHS(k, draw_bounds, seed=randomSeed + ic))
+                new_opt = torch.cat(new_opt_list)
+            else:
+                print(f"\n\t ~~~~ Completing set with {n_fill} extra points around ({RandomRangeBounds*100}%) the best predicted point")
+                draw_bounds, _, _ = SBOcorrections.factorBounds(
+                    center=x_optRandom[ib],
+                    bounds=fun.bounds,
+                    BoundsReduction=RandomRangeBounds,
+                    printYN=False,
+                    bounds_lim=stepSettings["bounds_orig"],
+                )
 
-            new_opt = SAMPLINGtools.LHS(best_points - x_optRandom.shape[0], draw_bounds, seed=randomSeed)
+                new_opt = SAMPLINGtools.LHS(n_fill, draw_bounds, seed=randomSeed)
             new_y = evaluators["acq_function"](new_opt.unsqueeze(1)).detach()
             x_optRandom = torch.cat((x_optRandom, new_opt)).to(stepSettings["dfT"])
             y_optRandom = torch.cat((y_optRandom, new_y)).to(stepSettings["dfT"])
@@ -720,6 +751,7 @@ def cleanupCandidateSet(
     RandomRangeBounds=0,
     it_number=1,
     seed=0,
+    fill_around_each=False,
 ):
     print("~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n")
     print("- Optimization clean-up phase")
@@ -747,6 +779,7 @@ def cleanupCandidateSet(
         RandomRangeBounds=RandomRangeBounds,
         it_number=it_number,
         seed=seed,
+        fill_around_each=fill_around_each,
     )
 
     # ~~~~ Order array

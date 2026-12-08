@@ -315,6 +315,11 @@ DESCRIPTION
     resubmit it. Optional `allocation.qos_cap`/`fallback_qos` move submissions above a per-user QOS cap (e.g. Perlmutter
     premium, 5 jobs) to a fallback QOS.
 
+*   ✨ **BO batches with several acquisition picks: random fill points around every pick.** New
+    `strategy_options.RandomFillAroundEach` (default false = unchanged): when the candidate set is completed up to
+    `points_per_step` with random points, they are split evenly between boxes of size `RandomRangeBounds` around every
+    acquisition pick (e.g. `keep_best: 25`, 100 points = 25 picks + 3 around each) instead of all around the best one.
+
 ### Bug Fixes
 
 *   🐛 **A remote session no longer blocks a driver when the server stops answering.** Every paramiko call that waits
