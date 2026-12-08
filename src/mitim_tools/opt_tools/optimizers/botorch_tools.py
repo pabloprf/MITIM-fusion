@@ -42,6 +42,16 @@ def optimize_function(fun, optimization_params = {}, writeTrajectory=False):
     if maxiter is not None:
         options["maxiter"] = maxiter
 
+    # Memory: score the raw samples (init_batch_limit) and optimize the restarts (batch_limit) in chunks
+    # of this size instead of all at once (BoTorch's default). Absent/None = BoTorch default.
+    for key in ("batch_limit", "init_batch_limit"):
+        if optimization_params.get(key) is not None:
+            options[key] = optimization_params[key]
+
+    # Starting batches for joint (sequential_q = False) q-batch optimization: None = BoTorch's random batches,
+    # "good" = batches built from the best single points (good_starting_batches below)
+    joint_init = optimization_params.get("joint_init", None)
+
     """
 	~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 	Optimization
@@ -68,15 +78,36 @@ def optimize_function(fun, optimization_params = {}, writeTrajectory=False):
     print(f"\t\t- Optimizing using optimize_acqf: {q = } {seq_message}, {num_restarts = }, {raw_samples = }")
 
     with IOtools.timer(name = "\n\t- Optimization"):
-        x_opt, _ = botorch.optim.optimize_acqf(
-            acq_function=fun_opt,
-            bounds=fun.bounds_mod,
-            raw_samples=raw_samples,
-            q=q,
-            sequential=sequential_q,
-            num_restarts=num_restarts,
-            options=options,
-        )
+        if (q > 1) and (not sequential_q) and (joint_init == "good"):
+            batch_initial_conditions = good_starting_batches(
+                fun,
+                fun_opt,
+                q,
+                n_batches=num_restarts,
+                n_singles=optimization_params.get("joint_init_singles") or raw_samples,
+                pool_size=optimization_params.get("joint_init_pool") or 16 * q,
+                min_dist=optimization_params.get("joint_init_min_dist") or 0.05,
+                chunk=options.get("init_batch_limit") or 64,
+            )
+            x_opt, _ = botorch.optim.optimize_acqf(
+                acq_function=fun_opt,
+                bounds=fun.bounds_mod,
+                q=q,
+                sequential=False,
+                num_restarts=num_restarts,
+                batch_initial_conditions=batch_initial_conditions,
+                options=options,
+            )
+        else:
+            x_opt, _ = botorch.optim.optimize_acqf(
+                acq_function=fun_opt,
+                bounds=fun.bounds_mod,
+                raw_samples=raw_samples,
+                q=q,
+                sequential=sequential_q,
+                num_restarts=num_restarts,
+                options=options,
+            )
 
     acq_evaluated = torch.Tensor(acq_evaluated)
 
@@ -99,3 +130,60 @@ def optimize_function(fun, optimization_params = {}, writeTrajectory=False):
     z_opt = torch.ones(x_opt.shape[0]).to(fun.stepSettings["dfT"]) * numZ
 
     return x_opt, y_res, z_opt, acq_evaluated
+
+
+def good_starting_batches(fun, acq_function, q, n_batches, n_singles, pool_size, min_dist, chunk=64, n_best_train=50, n_near_each=20):
+    """
+    Starting batches for joint q-batch optimization (joint_init: "good"). Random starting batches of q points are
+    mostly poor for large q (the joint search cannot repair them all), so:
+      1. Score single points (q = 1): n_singles Sobol points in the bounds, plus n_near_each points scattered (5% of
+         each range) around each of the n_best_train training points with the best objective at the GP mean.
+      2. Keep the best pool_size.
+      3. Build n_batches batches of q pool points each, picked in a random order that favours better points
+         (Gumbel-perturbed scores), skipping points closer than min_dist (in units of each bound range) to a point
+         already in that batch; if not enough are far enough apart, fill with the next best.
+    Returns a tensor (n_batches, q, dim) for optimize_acqf(batch_initial_conditions=...).
+    """
+    bounds = fun.bounds_mod
+    lo, hi = bounds[0], bounds[1]
+    x_train = fun.evaluators["GP"].train_X.to(bounds)
+
+    # 1. Candidate single points
+    sobol = botorch.utils.sampling.draw_sobol_samples(bounds, n=n_singles, q=1, seed=fun.seed).squeeze(1)
+    with torch.no_grad():
+        y_train = fun.evaluators["residual_function"](x_train)  # objective at the GP mean (higher = better)
+    y_train = y_train.reshape(x_train.shape[0], -1).mean(dim=-1)  # one value per point, whatever the output shape
+    best_train = x_train[y_train.argsort(descending=True)[:n_best_train]]
+    generator = torch.Generator(device=bounds.device).manual_seed(fun.seed)
+    near = best_train.repeat(n_near_each, 1)
+    near = near + 0.05 * (hi - lo) * torch.randn(near.shape, generator=generator, device=bounds.device, dtype=bounds.dtype)
+    candidates = torch.cat((sobol, torch.max(torch.min(near, hi), lo)))
+
+    # 2. Score one at a time (q = 1), in chunks to limit memory, and keep the best pool_size
+    with torch.no_grad():
+        values = torch.cat([acq_function(c.unsqueeze(1)) for c in candidates.split(chunk)])
+    order = values.argsort(descending=True)[:pool_size]
+    pool, pool_values = candidates[order], values[order]
+    pool_norm = (pool - lo) / (hi - lo)
+
+    # 3. Build the starting batches
+    batches = []
+    for _ in range(n_batches):
+        priority = pool_values + torch.distributions.Gumbel(0.0, 1.0).sample(pool_values.shape).to(pool_values)
+        ranked = priority.argsort(descending=True).tolist()
+        chosen = []
+        for i in ranked:
+            if all(torch.linalg.norm(pool_norm[i] - pool_norm[c]) >= min_dist for c in chosen):
+                chosen.append(i)
+            if len(chosen) == q:
+                break
+        for i in ranked:  # not enough spread-out points: fill ignoring the distance
+            if len(chosen) == q:
+                break
+            if i not in chosen:
+                chosen.append(i)
+        batches.append(pool[chosen])
+
+    print(f"\t\t- Good starting batches: {candidates.shape[0]} single points scored, pool of {pool.shape[0]} (best single acquisition {pool_values[0]:.4e}, worst in pool {pool_values[-1]:.4e}), {n_batches} batches of {q}")
+
+    return torch.stack(batches)

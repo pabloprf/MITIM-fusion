@@ -320,6 +320,12 @@ DESCRIPTION
     `points_per_step` with random points, they are split evenly between boxes of size `RandomRangeBounds` around every
     acquisition pick (e.g. `keep_best: 25`, 100 points = 25 picks + 3 around each) instead of all around the best one.
 
+*   ✨ **BoTorch joint q-batch optimization from good starting batches.** `optimizer_options.botorch.joint_init: "good"`
+    (with `sequential_q: false`, `keep_best > 1`) builds each restart's starting batch from the best single points,
+    spread apart, instead of random batches, which at large q leave many wasted picks. New `batch_limit` /
+    `init_batch_limit` are passed to BoTorch to score and optimize in chunks (lower peak memory). All default off.
+    Example: `tests/capability_tests/optimization_02_batch_acquisition.py`.
+
 ### Bug Fixes
 
 *   🐛 **A remote session no longer blocks a driver when the server stops answering.** Every paramiko call that waits
