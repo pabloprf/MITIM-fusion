@@ -1,5 +1,11 @@
-import math
+import os
+import json
+import shutil
+import tempfile
 import datetime
+import functools
+from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 import numpy as np
 import copy
@@ -9,9 +15,9 @@ from mitim_tools.gacode_tools.utils import GACODEdefaults, CGYROutils
 from mitim_tools.simulation_tools import SIMtools
 from mitim_tools.simulation_tools.utils import SIMplot
 from mitim_tools.misc_tools import GRAPHICStools, CONFIGread
+from mitim_tools.misc_tools.FARMINGtools import SlurmState
 from mitim_tools.gacode_tools.utils import GACODEplotting
 from mitim_tools.misc_tools.LOGtools import printMsg as print
-from IPython import embed
 
 
 def _annotate_missing(ax, reason):
@@ -30,493 +36,261 @@ def _annotate_missing(ax, reason):
     )
 
 
-def _format_wall_seconds(s):
-    s = int(s)
-    h, rem = divmod(s, 3600)
-    m, sec = divmod(rem, 60)
-    if h > 0:
-        return f"{h}h{m:02d}m{sec:02d}s"
-    if m > 0:
-        return f"{m}m{sec:02d}s"
-    return f"{sec}s"
+# Watchdog, CostGuard, the shell templates and body_keeping_exit_status live in simulation_tools/gk_control
+# (aliases kept as CGYROtools attributes)
+from mitim_tools.simulation_tools.gk_control import markers
+from mitim_tools.simulation_tools.gk_control.shell import (
+    body_keeping_exit_status, _ShellTemplate, _shell_text, _WATCHDOG_BASH, _PROBE_BASH, _REQUEUE_TRIM_BASH)
+from mitim_tools.simulation_tools.gk_control.watchdog import Watchdog
+from mitim_tools.simulation_tools.gk_control import watchdog as _watchdog
+from mitim_tools.simulation_tools.gk_control.cost_guard import CostGuard
+from mitim_tools.misc_tools import FARMINGtools as _FARMINGtools
+
+# Before retrieve() drops bin.cgyro.restart.old next to a bin.cgyro.restart, repair the pair as a launch would
+# (cgyro_restart_validate.sh): after a failed restart write the .old is the only intact checkpoint
+_FARMINGtools.REMOTE_PAIR_REPAIRS["bin.cgyro.restart"] = functools.partial(_watchdog.restart_validate, apply=True)
 
 
-def cgyro_per_task_status(sim):
+class CgyroLaunchBody:
     '''
-    Custom checker for `mitim_simulation.check(custom_checker=...)` that
-    prints, for every (subfolder, rho) currently tracked by
-    `sim.kwargs_organize`, a per-task status line derived from the CGYRO
-    output files on the remote (`out.cgyro.info`, `out.cgyro.timing`,
-    `out.cgyro.tag`) plus the global slurm STATE captured by the outer
-    poller in `simulation_job.infoSLURM`.
-
-    One SSH round-trip per check poll — the remote side loops through all
-    folders and emits a
-    `folder|raw_state|avg_total|steps|wall_seconds|since_update_seconds|tag_token`
-    line per element, which we then reclassify and pretty-print locally.
-
-    Per-task classification, in priority order:
-        1. `out.cgyro.tag` present  -> trust its token (FINISHED/TIMEOUT/ERROR/...)
-        2. `out.cgyro.timing` mtime stale (no append for max(60, min(600, 3*avg))s)
-              -> STALLED (or TIMED_OUT if slurm STATE is also terminal). This is
-                 the signal that catches slurm wall-clock kills, since
-                 `out.cgyro.info` mtime never moves after init and the prior
-                 "wall since init" alone made killed runs look identical to
-                 live ones.
-        3. slurm global STATE in {NOT FOUND, COMPLETED, TIMEOUT, FAILED,
-              CANCELLED} while the per-task raw state is still RUNNING
-              -> TIMED_OUT (catches the case where the staleness threshold
-                 has not yet elapsed but the job is already gone).
-        4. otherwise -> raw state (NOT_STARTED / INITIALIZED / RUNNING).
+    Bash body of one radial CGYRO call: the environment every MPI rank inherits, the launch shape the
+    machine needs, and the marker/cleanup files the rest of MITIM reads back. `build(watchdog)`
+    assembles them into the body SIMtools' JobScript builders stage.
     '''
 
-    job = getattr(sim, "simulation_job", None)
-    kwargs_organize = getattr(sim, "kwargs_organize", None)
-    if job is None or kwargs_organize is None or not getattr(job, "launchSlurm", False):
-        return []
+    def __init__(self, folder, p, n=1, additional_command="", resolved=None, cpus_per_node=1, omp_threads_cpu=None):
+        from mitim_tools.misc_tools import SLURMtools
 
-    # Global slurm STATE from the outer poller. Coarse (one row per job, not
-    # per array task), so we use it only as a tiebreaker on top of the
-    # per-task filesystem signals — never as the primary classifier.
-    info_slurm = getattr(job, "infoSLURM", None) or {}
-    slurm_state = info_slurm.get("STATE")
-    job_terminal = slurm_state in ("NOT FOUND", "COMPLETED", "TIMEOUT", "FAILED", "CANCELLED")
+        self.folder = folder
+        self.p = p
+        self.additional_command = additional_command
+        self.cpus_per_node = cpus_per_node
+        self.machine = CONFIGread.machineSettings(code='cgyro')
 
-    # Structured rows returned to the caller (cgyro_per_task_callback) so the
-    # auto-resubmit orchestrator can act on STALLED / STALLED_INIT entries
-    # past their kill threshold without re-parsing the printed lines.
-    rows = []
+        # MPI layout is resolved centrally in SLURMtools so the invented knobs (full-node MPI on GPU
+        # machines, MPS sharing) live in one place instead of here and in code_slurm_settings.
+        # omp_threads_cpu (allocation knob, CPU-only machines) must reach this resolve too: it sets
+        # the -n/-nomp written below, while SIMtools' own resolve only sizes the sbatch
+        allocation = {'resources_per_call': int(n)}
+        if omp_threads_cpu is not None:
+            allocation['omp_threads_cpu'] = omp_threads_cpu
+        self.resolved = resolved if resolved is not None else SLURMtools.resolve(
+            code='cgyro', allocation=allocation, verbose=False)
+        self.mpi = self.resolved.mpi
+        self.nodes = self.mpi.get("nodes", 1)   # >1 for multi-node radial calls (resources_per_call > gpus_per_node)
 
-    # Flatten code_executor into an ordered list of "subfolder/rho_{val:.4f}"
-    # folder paths matching the slurm-array layout built by SIMtools._run.
-    folders = []
-    for sub, rhos in kwargs_organize["code_executor"].items():
-        for rho in rhos:
-            folders.append(f"{sub}/rho_{float(rho):.4f}")
-    if not folders:
-        return []
+        # Bash mode inside an existing SLURM allocation (driver under salloc/sbatch)
+        self.bash_mode = self.resolved.submission_type == "bash" and self.mpi.get("numa") is not None
+        self.srun_wrap = bool(self.machine.get("srun_wrap_calls", False)) and self.bash_mode
+        if self.srun_wrap and self.nodes > 1:
+            raise ValueError("[MITIM] srun_wrap_calls supports single-node radial calls only (resources_per_call <= gpus_per_node)")
+        self.hosts = SIMtools.slurm_allocation_hostnames() if self.bash_mode else []
 
-    folder_list_sh = " ".join(f'"{f}"' for f in folders)
+    # ------------------------------------------------------------------
+    def env_exports(self):
+        '''
+        What every rank must inherit. Without OMP_NUM_THREADS the OpenMPI launcher prints "could not
+        find environment variable OMP_NUM_THREADS" and the CGYRO launcher's NUMA->GPU binding (driven
+        by -numa/-mpinuma) silently collapses: all ranks end up on GPU 0 and OOM. OMP_STACKSIZE=1G is
+        the GACODE-recommended default for GPU offload kernels; too small and the first large-grid
+        kernel segfaults. OMPI_MCA_io=^ompio picks anything but OMPIO, which on NFS (engaging /orcd)
+        spent 30-100 s per output step against <1 s for ROMIO; not a ROMIO name, since the component
+        is romio321 in OpenMPI 4 and romio341 in OpenMPI 5 and naming one the build lacks leaves no
+        MPI-IO at all (CGYRO dies in cgyro_write_hosts). Ignored by MPICH-based builds (Perlmutter GPU).
 
-    # Single shell script executed remotely. Avg/steps awk reads every numeric
-    # line in the "Run time" block (header "... TOTAL" is skipped by the
-    # numeric-field guard) and averages the last column (TOTAL). We capture
-    # mtime of out.cgyro.timing (live-append signal — moves every step) in
-    # addition to mtime of out.cgyro.info (init timestamp — never moves), and
-    # the first non-empty token of out.cgyro.tag if it exists.
-    script = (
-        f"cd {job.folderExecution} && for folder in {folder_list_sh}; do\n"
-        '    info="$folder/out.cgyro.info"; timing="$folder/out.cgyro.timing"; tag="$folder/out.cgyro.tag"\n'
-        '    now=$(date +%s)\n'
-        '    if [ -f "$info" ]; then\n'
-        '        info_mtime=$(stat -c %Y "$info"); wall=$((now - info_mtime))\n'
-        '        if [ -f "$timing" ]; then\n'
-        "            avg=$(awk '/^Run time/{run=1; next} run && NF>=14 && ($NF+0==$NF){s+=$NF; n++} END{if(n>0) printf \"%.3f\", s/n; else printf \"NA\"}' \"$timing\")\n"
-        "            steps=$(awk '/^Run time/{run=1; next} run && NF>=14 && ($NF+0==$NF){n++} END{print n+0}' \"$timing\")\n"
-        '            timing_mtime=$(stat -c %Y "$timing"); since_update=$((now - timing_mtime))\n'
-        '            state="RUNNING"\n'
-        '        else\n'
-        '            avg="NA"; steps="0"; since_update=$wall; state="INITIALIZED"\n'
-        '        fi\n'
-        '        tag_token="-"\n'
-        '        if [ -f "$tag" ]; then\n'
-        "            tk=$(awk 'NF>0 {print $1; exit}' \"$tag\")\n"
-        '            [ -n "$tk" ] && tag_token="$tk"\n'
-        '        fi\n'
-        '        echo "$folder|$state|$avg|$steps|$wall|$since_update|$tag_token"\n'
-        '    else\n'
-        '        echo "$folder|NOT_STARTED|NA|0|0|0|-"\n'
-        '    fi\n'
-        "done"
-    )
-
-    try:
-        job.connect()
-        out, _err = job.execute(script, printYN=False)
-        job.close()
-    except Exception as e:
-        print(f"\t- [per-task status] remote inspection failed ({e}); continuing", typeMsg='w')
-        return []
-
-    if isinstance(out, bytes):
-        out = out.decode(errors="replace")
-    out = out or ""
-
-    print(f"\t- Per-task CGYRO status ({len(folders)} element(s)):")
-    for raw in out.splitlines():
-        parts = raw.strip().split("|")
-        if len(parts) < 7:
-            continue
-        folder, state, avg, steps, wall, since_update, tag_token = parts[:7]
-
-        try:
-            wall_i = max(0, int(wall))
-        except ValueError:
-            wall_i = 0
-        try:
-            since_update_i = max(0, int(since_update))
-        except ValueError:
-            since_update_i = 0
-        try:
-            avg_f = float(avg)
-        except ValueError:
-            avg_f = None
-
-        # Stale-output threshold scales with the run's own step time so a slow
-        # nonlinear case (~30s/step) is not flagged after a single missed step
-        # while a fast linear case (~0.5s/step) still gets a generous grace
-        # window. Floor 300s (5min) so short I/O pauses, checkpoint writes,
-        # and intermittent filesystem blips don't false-flag healthy runs;
-        # ceiling 600s. When avg is unknown (INITIALIZED), fall back to 180s.
-        if avg_f is not None and avg_f > 0:
-            stale_threshold = max(300, min(600, int(3 * avg_f)))
-        else:
-            stale_threshold = 180
-
-        wall_str = _format_wall_seconds(wall_i) if wall_i > 0 else "—"
-        update_str = _format_wall_seconds(since_update_i)
-
-        # Reclassify (priority: terminal tag > staleness > slurm-terminal > raw).
-        # Only FINISHED/TIMEOUT/ERROR tag tokens override the state. Any other
-        # non-empty token (e.g. CGYRO phase indicators like "100"/"200") is
-        # informational — surfaced as a suffix on the normal per-state line so
-        # the step/avg/wall detail is preserved instead of being replaced by a
-        # terse raw= fallback.
-        effective = state
-        reason = ""
-        tag_suffix = ""
-        tk = tag_token.upper() if (tag_token and tag_token != "-") else ""
-
-        if tk == "FINISHED":
-            effective, reason = "FINISHED", " (out.cgyro.tag=FINISHED)"
-        elif tk == "TIMEOUT":
-            effective, reason = "TIMED_OUT", " (out.cgyro.tag=TIMEOUT)"
-        elif tk == "ERROR":
-            effective, reason = "ERROR", " (out.cgyro.tag=ERROR)"
-        else:
-            if tk:
-                tag_suffix = f" [out.cgyro.tag={tag_token}]"
-            if state == "RUNNING" and since_update_i > stale_threshold:
-                if job_terminal:
-                    effective = "TIMED_OUT"
-                    reason = f" (no out.cgyro.timing update for {update_str}; slurm STATE={slurm_state})"
-                else:
-                    effective = "STALLED"
-                    reason = f" (no out.cgyro.timing update for {update_str}; threshold {stale_threshold}s — slurm wall-clock kill or rank crash likely)"
-            elif state == "INITIALIZED" and since_update_i > stale_threshold:
-                effective = "STALLED_INIT"
-                reason = f" (no out.cgyro.timing after {update_str}; threshold {stale_threshold}s)"
-            elif state == "RUNNING" and job_terminal:
-                effective = "TIMED_OUT"
-                reason = f" (slurm STATE={slurm_state})"
-
-        if effective == "NOT_STARTED":
-            print(f"\t     {folder}: pending — no out.cgyro.info on disk yet{tag_suffix}")
-        elif effective == "INITIALIZED":
-            print(f"\t     {folder}: initialized — out.cgyro.info present, awaiting out.cgyro.timing (wall since init: {wall_str}){tag_suffix}")
-        elif effective == "RUNNING":
-            print(f"\t     {folder}: running — {steps} step(s), avg TOTAL/step = {avg}s (wall since init: {wall_str}, last update {update_str} ago){tag_suffix}")
-        elif effective == "STALLED":
-            print(f"\t     {folder}: stalled{reason} — {steps} step(s), avg TOTAL/step = {avg}s (wall since init: {wall_str}){tag_suffix}", typeMsg='w')
-        elif effective == "STALLED_INIT":
-            print(f"\t     {folder}: stalled at init{reason} — out.cgyro.timing never appeared (wall since init: {wall_str}){tag_suffix}", typeMsg='w')
-        elif effective == "TIMED_OUT":
-            print(f"\t     {folder}: timed out{reason} — {steps} step(s), avg TOTAL/step = {avg}s (wall since init: {wall_str}, last update {update_str} ago){tag_suffix}", typeMsg='w')
-        elif effective == "FINISHED":
-            print(f"\t     {folder}: finished{reason} — {steps} step(s), avg TOTAL/step = {avg}s (wall since init: {wall_str}){tag_suffix}", typeMsg='i')
-        elif effective == "ERROR":
-            print(f"\t     {folder}: ERROR{reason} — {steps} step(s), avg TOTAL/step = {avg}s (wall since init: {wall_str}){tag_suffix}", typeMsg='w')
-        else:
-            print(f"\t     {folder}: {effective.lower()}{reason} — raw='{raw}'")
-
-        rows.append({
-            "folder": folder,
-            "raw_state": state,
-            "effective": effective,
-            "since_update_i": since_update_i,
-            "wall_i": wall_i,
-            "avg_f": avg_f,
-            "stale_threshold_warn": stale_threshold,
-            "tag_token": tag_token,
-        })
-
-    return rows
-
-
-# Slurm task states that mean the work unit is no longer in flight (regardless of
-# whether it succeeded). Hitting any of these is a hard "do not rescue" signal:
-# - COMPLETED / COMPLETING / DEADLINE: cgyro reached MAX_TIME and exited cleanly.
-#   Common false-positive case for the staleness heuristic when CGYRO does not
-#   write out.cgyro.tag (e.g. natural MAX_TIME exit on certain CGYRO versions).
-# - CANCELLED / FAILED / TIMEOUT / NODE_FAIL / OUT_OF_MEMORY / BOOT_FAIL /
-#   PREEMPTED / REVOKED: task is dead and won't progress; rescue would just
-#   restart from the warm-start, which the cap-1 BO loop will retry next iteration.
-_SLURM_TERMINAL_STATES = frozenset({
-    "COMPLETED", "COMPLETING", "CANCELLED", "FAILED", "TIMEOUT",
-    "OUT_OF_MEMORY", "BOOT_FAIL", "NODE_FAIL", "PREEMPTED", "REVOKED",
-    "DEADLINE",
-})
-
-
-def _slurm_state_for_target(job, target):
-    '''
-    Return the slurm state for `target` (a "<jobid>" or "<jobid>_<idx>" string),
-    queried via `sacct -X --format=State`. Returns the uppercased state token,
-    or None if sacct produced no useful output (e.g. site without sacct, jobid
-    too old to be in the accounting window). The caller treats None as "no
-    signal -- continue with the existing decision tree" rather than as a
-    terminal verdict.
-    '''
-    cmd = f'sacct -j {target} -X --format=State -n -P'
-    try:
-        out, _err = job.execute(cmd, printYN=False)
-    except Exception as e:
-        print(f"\t    * sacct query for {target} failed ({type(e).__name__}: {e}); proceeding without per-task slurm-state guard", typeMsg='w')
-        return None
-    if isinstance(out, bytes):
-        out = out.decode(errors='replace')
-    out = (out or "").strip()
-    if not out:
-        return None
-    # Multiple lines possible (sacct emits one row per step). The first non-empty
-    # line is the parent task state — what we actually care about.
-    first = out.splitlines()[0].strip()
-    if not first:
-        return None
-    # State strings can carry trailing markers like "CANCELLED+" or
-    # "CANCELLED by 12345"; canonicalize to the leading word.
-    return first.split()[0].rstrip("+").upper()
-
-
-def _cgyro_handle_stalled_tasks(sim, rows):
-    '''
-    Stall-rescue orchestrator for CGYRO array submissions. Consumes the rows
-    returned by `cgyro_per_task_status` and, for any rho whose since-update
-    has exceeded the auto-resubmit kill threshold, scancels just that array
-    task, cleans its remote subfolder of stale signal files (preserving
-    bin.cgyro.restart so the new task warm-starts from where the dead one
-    left off), parses the bad node from infoSLURM["NODELIST"], and resubmits
-    a single-task sbatch via `mitim_job.resubmit_single_task` with an
-    --exclude on that node so the rescue lands somewhere else.
-
-    Per-rho retries are capped at `auto_resubmit_settings["max_resubmits_per_rho"]`
-    (default 1). Once exhausted, that rho is left alone — fetch will note the
-    missing per-rho outputs at fetch time and downstream PORTALS handles the
-    gap (e.g. TGLF fallback in transport_cgyro). The ledger is persisted into
-    the submission metadata after every successful resubmit so a re-attached
-    PORTALS picks up child jobids on restart.
-
-    Silently no-ops when:
-      - sim.auto_resubmit_settings is missing or enabled=False
-      - sim.kwargs_organize lacks array_index_by_folder / per_folder_commands
-        (non-array submission — the rescue path is array-only)
-      - no rows are stalled past their kill threshold
-    '''
-    settings = getattr(sim, "auto_resubmit_settings", None) or {}
-    if not settings.get("enabled", False):
-        return
-
-    init_kill_s = int(settings.get("stall_init_kill_seconds", 1800))
-    run_kill_s  = int(settings.get("stall_running_kill_seconds", 1800))
-    cap         = int(settings.get("max_resubmits_per_rho", 1))
-
-    job = getattr(sim, "simulation_job", None)
-    if job is None:
-        return
-
-    array_index_by_folder = (sim.kwargs_organize or {}).get("array_index_by_folder", {})
-    per_folder_commands   = (sim.kwargs_organize or {}).get("per_folder_commands", {})
-    if not array_index_by_folder or not per_folder_commands:
-        return  # not a slurm_array submission — single-task rescue not applicable
-
-    info_slurm = getattr(job, "infoSLURM", None) or {}
-    parent_nodes = info_slurm.get("NODELIST")
-    # squeue prints "(null)" when the job is queued or "n/a" on some sites; both mean "no node yet".
-    if parent_nodes in (None, "(null)", "n/a", "(None)"):
-        parent_nodes = None
-
-    if not hasattr(sim, "_resubmit_ledger") or sim._resubmit_ledger is None:
-        sim._resubmit_ledger = {}
-
-    candidates = []
-    for row in rows:
-        folder, state, since = row["folder"], row["effective"], row["since_update_i"]
-        if state == "STALLED" and since > run_kill_s:
-            candidates.append((row, run_kill_s))
-        elif state == "STALLED_INIT" and since > init_kill_s:
-            candidates.append((row, init_kill_s))
-
-    if not candidates:
-        return
-
-    print(f"\t- [auto-resubmit] {len(candidates)} stalled task(s) past the kill threshold; attempting rescue", typeMsg='w')
-
-    try:
-        job.connect()
-    except Exception as e:
-        print(f"\t- [auto-resubmit] could not open SSH connection ({type(e).__name__}: {e}); skipping rescue this poll", typeMsg='w')
-        return
-
-    metadata_dirty = False
-    try:
-        for row, threshold in candidates:
-            folder = row["folder"]
-            state  = row["effective"]
-            since  = row["since_update_i"]
-
-            ledger = sim._resubmit_ledger.setdefault(folder, {
-                "n_attempts": 0,
-                "child_jobids": [],
-                "last_action_at": None,
-                "status": "active",
-            })
-
-            if ledger.get("status") == "EXHAUSTED" or ledger["n_attempts"] >= cap:
-                if ledger.get("status") != "EXHAUSTED":
-                    ledger["status"] = "EXHAUSTED"
-                    metadata_dirty = True
-                print(
-                    f"\t  - [auto-resubmit] {folder}: {state} {since}s (>{threshold}s) — "
-                    f"RESUBMIT_EXHAUSTED ({ledger['n_attempts']}/{cap}); leaving as-is",
-                    typeMsg='w',
-                )
-                continue
-
-            attempt = ledger["n_attempts"] + 1
-            print(
-                f"\t  - [auto-resubmit] {folder}: {state} {since}s (>{threshold}s) — "
-                f"attempting rescue {attempt}/{cap}",
-                typeMsg='w',
+        In bash mode the srun-based launchers also need the step pinned to one node holding its own
+        GPUs, so the concurrent calls the bash builder backgrounds land on different nodes (a shared
+        node would map two calls onto the same GPUs via SLURM_LOCALID). srun honors these as input
+        environment variables; the node count is read from SLURM_JOB_NUM_NODES (SLURM_NNODES alone is
+        ignored), both are set for safety.
+        '''
+        exports = (
+            f"export OMP_NUM_THREADS={self.mpi['nomp']}\n"
+            f"export OMP_STACKSIZE=1G\n"
+            "export OMPI_MCA_io=^ompio\n"
+        )
+        exports += self.host_selection()
+        if self.bash_mode and not self.srun_wrap:
+            exports += (
+                f"export SLURM_JOB_NUM_NODES={self.nodes}\n"
+                f"export SLURM_NNODES={self.nodes}\n"
+                f"export SLURM_GPUS_PER_NODE={self.mpi['numa']}\n"
             )
+            if self.hosts:
+                exports += "export SLURM_JOB_NODELIST=$_sel; export SLURM_NODELIST=$_sel\n"
+        return exports
 
-            array_idx = array_index_by_folder.get(folder)
+    @property
+    def calls_per_node(self):
+        '''How many radial calls share one node: >1 when a call takes fewer GPUs than the node has.'''
+        gpus_per_node = int(self.machine.get("gpus_per_node") or 0)
+        return max(1, gpus_per_node // self.mpi['numa']) if gpus_per_node else 1
 
-            # Resolve which jobid to scancel: latest child if the orchestrator
-            # already rescued this rho on a previous poll, otherwise the
-            # parent array's task at the stalled index.
-            if ledger["child_jobids"]:
-                scancel_target = ledger["child_jobids"][-1]
-                rescuing_child = True
-            elif array_idx is not None and job.jobid is not None:
-                scancel_target = f"{job.jobid}_{array_idx}"
-                rescuing_child = False
-            else:
-                print(f"\t    * cannot resolve scancel target (jobid={job.jobid}, array_idx={array_idx}); skipping {folder}", typeMsg='w')
-                continue
+    def host_selection(self):
+        '''
+        Node choice happens in bash: the builder runs ONE body for every radius in a loop, SIMtools
+        exports the allocation as MITIM_HOSTS and a 1-based MITIM_CALL counter, and call k takes
+        hosts [(k-1)*nodes, k*nodes). When several calls share a node, call k takes host k // calls_per_node;
+        which of that node's GPUs it gets is SLURM's choice (see _srun_step).
+        '''
+        if not self.hosts:
+            return ""
+        if self.calls_per_node > 1:
+            return f"_cpn={self.calls_per_node}; _k=$((MITIM_CALL-1)); _nh=${{#MITIM_HOSTS[@]}}; _sel=${{MITIM_HOSTS[$(( (_k/_cpn) % _nh ))]}}\n"
+        return (
+            f"_npc={self.nodes}; _k=$((MITIM_CALL-1)); _nh=${{#MITIM_HOSTS[@]}}; _sel=\"\"\n"
+            f"for _j in $(seq 0 $((_npc-1))); do _h=${{MITIM_HOSTS[$(( (_k*_npc+_j) % _nh ))]}}; _sel=\"${{_sel}}${{_sel:+,}}${{_h}}\"; done\n"
+        )
 
-            # Guard against false-positive STALLED classifications. CGYRO does
-            # not always write out.cgyro.tag on a clean MAX_TIME exit, so a
-            # finished run can still match the "no out.cgyro.timing update for
-            # >threshold s" heuristic. Slurm knows the truth: query sacct for
-            # the per-task state and skip the rescue if the task is already in
-            # a terminal state (COMPLETED, FAILED, ...). For child rescues,
-            # the same guard handles "rescue child finished naturally before
-            # the next poll" cases. None means sacct gave no signal — fall
-            # through to the existing rescue path rather than block on an
-            # unsupported sacct setup.
-            slurm_state = _slurm_state_for_target(job, scancel_target)
-            if slurm_state in _SLURM_TERMINAL_STATES:
-                ledger["status"] = f"TERMINAL_NO_RESCUE:{slurm_state}"
-                metadata_dirty = True
+    def _cgyro_invocation(self, folder=None, numa=True, trailing=None):
+        '''The cgyro command line. `trailing` defaults to a space plus additional_command, empty or not.'''
+        m = self.mpi
+        layout = f"-numa {m['numa']} -mpinuma {m['mpinuma']} " if numa else ""
+        tail = f" {self.additional_command}" if trailing is None else trailing
+        return (f"cgyro -e {folder or self.folder} -n {m['n']} -nomp {m['nomp']} "
+                f"{layout}-p {self.p}{tail}")
+
+    def _srun_step(self):
+        '''
+        Machines whose gacode launcher is OpenMPI `mpirun` (engaging PSFCR8_GPU): inside a multi-node
+        allocation mpirun launches its daemons wherever SLURM puts them and ignores hostfiles. Run each
+        radial call as an srun step ON its node instead (numa tasks so the step owns the node's CPUs and
+        GPUs; only task 0 runs mpirun) with the SLURM view narrowed to that node, so mpirun spawns its
+        ranks locally with no daemons. Enabled per machine with `srun_wrap_calls: true` (single-node
+        calls only). No SLURM_* exports outside the step: srun would read them as options. The step takes
+        the node's whole CPU share of its GPUs (128 cores / 4 GPUs -> 32 per task on engaging R8), not
+        just nomp: a whole-node cpuset is what lets the NUMA platform place ranks by rankfile.
+        '''
+        m = self.mpi
+        inner = (
+            "if [ \"$SLURM_PROCID\" != \"0\" ]; then exit 0; fi; "
+            "export H=$(hostname); export SLURM_JOB_NODELIST=$H SLURM_NODELIST=$H SLURM_JOB_NUM_NODES=1 SLURM_NNODES=1 "
+            f"SLURM_TASKS_PER_NODE={m['numa']} SLURM_NTASKS={m['numa']} SLURM_NPROCS={m['numa']} SLURM_JOB_CPUS_PER_NODE={m['nomp'] * m['numa']}; "
+            f"export OMP_NUM_THREADS={m['nomp']} OMP_STACKSIZE=1G OMPI_MCA_io=^ompio; "
+            + self._cgyro_invocation(folder='"$MITIM_FOLDER"', trailing="")
+        )
+        gpus_per_node = int(self.machine.get("gpus_per_node") or m['numa'])
+        if self.calls_per_node > 1:
+            # Calls sharing a node: each step owns its GPUs and cores exclusively (no --overlap, --exact),
+            # so the gacode wrapper's CUDA_VISIBLE_DEVICES=<local rank> resolves inside the step's own
+            # device cgroup. With --overlap every step was handed the node's first GPU. A step also
+            # takes the job's whole --mem unless told its share, which serializes the calls.
+            sharing = f"--exact ${{SLURM_MEM_PER_NODE:+--mem=$((SLURM_MEM_PER_NODE/{self.calls_per_node}))M}}"
+            cpus_per_task = m['nomp']
+        else:
+            sharing, cpus_per_task = "--overlap", max(m['nomp'], self.cpus_per_node // max(gpus_per_node, 1))
+        return (f"srun -N1 -n{m['numa']} -c{cpus_per_task} --gpus-per-node={m['numa']} --cpu-bind=none ${{_sel:+-w $_sel}} {sharing} --export=ALL "
+                f"bash -c '{inner}' {self.additional_command}")
+
+    def launch(self):
+        '''Environment plus the cgyro invocation in the shape this machine needs.'''
+        if self.srun_wrap:
+            return self.env_exports() + f"export MITIM_FOLDER={self.folder}\n" + self._srun_step()
+        return self.env_exports() + self._cgyro_invocation(numa=self.mpi.get("numa") is not None)
+
+    def markers(self):
+        '''(marker_cmd, cleanup_cmd) around the launch; see gk_control.watchdog.launch_markers.'''
+        return _watchdog.launch_markers(f"{self.p}/{self.folder}")
+
+    def exit_verdict(self):
+        '''0 -> 1 when CGYRO did not finish, accepted stop -> 0; see gk_control.watchdog.exit_verdict.'''
+        return _watchdog.exit_verdict(f"{self.p}/{self.folder}")
+
+    def build(self, watchdog):
+        marker_cmd, cleanup_cmd = self.markers()
+        return body_keeping_exit_status(marker_cmd, watchdog.wrap(self.launch()), cleanup_cmd, self.exit_verdict())
+
+
+# ----------------------------------------------------------------------------------------------------
+# Run control (per-task status, stall rescue, submission lifecycle, extra points, the GKRunControl half of
+# the CGYRO class) lives in simulation_tools/gk_control; these names stay reachable as CGYROtools attributes
+# ----------------------------------------------------------------------------------------------------
+from mitim_tools.simulation_tools.gk_control.status import (
+    _format_wall_seconds, _SLURM_JOB_GONE_STATES, TaskState, seconds_remaining, seconds_to_accept, _as_seconds, _as_float,
+    RadiusStatus, CgyroProbe)
+from mitim_tools.simulation_tools.gk_control.rescue import (
+    _slurm_elapsed_seconds, _slurm_state_for_target, LedgerEntry, StallRescuer, _cgyro_handle_stalled_tasks,
+    _utc_now, _seconds_since)
+from mitim_tools.simulation_tools.gk_control.submission import cgyro_per_task_status, cgyro_per_task_callback
+from mitim_tools.simulation_tools.gk_control.extra_points import ArrayExtraPoints
+from mitim_tools.simulation_tools.gk_control.cgyro_client import GKRunControl
+
+class _ResolvedControls:
+    '''
+    The controls `_run_prepare` will actually materialise, resolved once for the `_enforce_*` steps:
+    the per-rho controls snapshot (input.cgyro.controls), replaced wholesale by the model-yaml block
+    when a code_settings label is given — which is what SIMtools.modifyInputs does — with extraOptions
+    read on top of it.
+    '''
+
+    def __init__(self, sim, extraOptions, code_settings=None):
+        controls = {}
+        if sim.rhos is not None and len(sim.rhos) > 0:
+            controls = dict(sim.inputs_files[sim.rhos[0]].controls)
+        if code_settings is not None:
+            try:
+                controls = GACODEdefaults.addCGYROcontrol(code_settings)
+            except Exception as e:
                 print(
-                    f"\t    * slurm reports {scancel_target} is already in terminal state "
-                    f"{slurm_state} (likely finished cleanly without writing out.cgyro.tag); "
-                    f"skipping rescue for {folder} -- detector classification was a false positive",
-                    typeMsg='i',
+                    f"\t- [preprocess] Could not resolve code_settings={code_settings!r} "
+                    f"against input.cgyro.models.yaml ({e}); falling back to controls file only",
+                    typeMsg="w",
                 )
-                continue
-            elif slurm_state is not None:
-                print(f"\t    * slurm reports {scancel_target} is {slurm_state}; proceeding with rescue", typeMsg='i')
+        self.controls = controls
+        self.extraOptions = extraOptions
 
-            try:
-                _, err = job.execute(f"scancel {scancel_target}", printYN=True)
-                if isinstance(err, bytes):
-                    err = err.decode(errors='replace')
-                if err and err.strip():
-                    print(f"\t    * scancel stderr (non-fatal): {err.strip()}", typeMsg='w')
-            except Exception as e:
-                print(f"\t    * scancel failed ({type(e).__name__}: {e}); skipping rescue for {folder}", typeMsg='w')
-                continue
+    def get(self, key, default=None):
+        '''The value that will be written for `key`, scalar or per-rho list.'''
+        return self.extraOptions.get(key, self.controls.get(key, default))
 
-            cleanup_files = ["out.cgyro.timing", "out.cgyro.tag", "out.cgyro.info", "slurm_output.dat", "slurm_error.dat"]
-            cleanup_cmd = (
-                f"cd {job.folderExecution}/{folder} && rm -f " + " ".join(cleanup_files)
-            )
-            try:
-                job.execute(cleanup_cmd, printYN=False)
-            except Exception as e:
-                print(f"\t    * remote cleanup failed ({type(e).__name__}: {e}); skipping rescue for {folder}", typeMsg='w')
-                continue
+    def as_list(self, key, n=1, cast=float, default=None):
+        '''(values broadcast to length n, the source value) for `key`; (None, None) when absent.'''
+        source = self.get(key, default)
+        if source is None:
+            return None, None
+        values = [cast(v) for v in source] if self.is_list(source) else [cast(source)]
+        return self.broadcast(values, n), source
 
-            # Bad-node exclusion: only meaningful when the parent array task
-            # was the one that stalled (NODELIST in infoSLURM is the parent
-            # array's nodes). For child-job rescues we don't currently track
-            # per-jobid NODELIST — accept that and let the resubmit land
-            # wherever slurm picks. Defensive: skip parsing if the column
-            # contains squeue's special "no node yet" sentinels.
-            bad_node = parent_nodes if (not rescuing_child) else None
+    @staticmethod
+    def is_list(value):
+        return isinstance(value, (list, np.ndarray))
 
-            label = f"_resubmit_{Path(folder).name}_a{attempt}"
-            code_call_str = per_folder_commands.get(folder)
-            if not code_call_str:
-                print(f"\t    * no stored bash body for {folder}; cannot resubmit", typeMsg='w')
-                continue
-
-            try:
-                new_jobid = job.resubmit_single_task(code_call_str, label, exclude_node=bad_node)
-            except Exception as e:
-                print(f"\t    * resubmit_single_task raised ({type(e).__name__}: {e}); ledger NOT incremented (will retry next poll)", typeMsg='w')
-                continue
-
-            if not new_jobid:
-                print(f"\t    * resubmit_single_task returned no jobid; ledger NOT incremented (will retry next poll)", typeMsg='w')
-                continue
-
-            ledger["n_attempts"] = attempt
-            ledger["child_jobids"].append(new_jobid)
-            ledger["last_action_at"] = datetime.datetime.utcnow().isoformat() + "Z"
-            metadata_dirty = True
-            print(f"\t    * rescued {folder}: new jobid={new_jobid} (attempt {attempt}/{cap}, exclude={bad_node})", typeMsg='i')
-    finally:
-        try:
-            job.close()
-        except Exception:
-            pass
-
-    if metadata_dirty:
-        try:
-            sim._write_submission_metadata(getattr(sim, "_base_subfolder", None))
-        except Exception as e:
-            print(f"\t- [auto-resubmit] metadata write failed ({type(e).__name__}: {e}); ledger held in-memory only", typeMsg='w')
+    @staticmethod
+    def broadcast(values, n):
+        '''A single value serves every rho; anything else is already per-rho.'''
+        return values * n if len(values) == 1 else values
 
 
-def cgyro_per_task_callback(sim):
+def _restart_outputs(max_time, delta_t, print_step):
     '''
-    Wrapper bound as `_custom_check_callback`: runs the existing per-task
-    detector (which prints and returns structured rows), then dispatches
-    stalled rows to the auto-resubmit orchestrator. Two-stage so users who
-    haven't opted into auto_resubmit_settings see byte-identical behavior to
-    the historical detect-only checker.
+    Data outputs within the run: CGYRO's time loop is i_time = 1..nint(MAX_TIME/DELTA_T) and it writes
+    a restart when mod(i_time, RESTART_STEP*PRINT_STEP) == 0, so RESTART_STEP*PRINT_STEP must not
+    exceed n_time. A ceil(MAX_TIME/(DELTA_T*PRINT_STEP)) overshoots n_time whenever the ratio is
+    non-integer (e.g. DELTA_T=0.006) and the restart then never fires.
     '''
-    rows = cgyro_per_task_status(sim)
-    if rows:
-        _cgyro_handle_stalled_tasks(sim, rows)
+    return max(1, int(round(max_time / delta_t)) // int(round(print_step)))
 
 
-class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
+def _coerced_restart_step(restart_step, n_outputs):
+    '''
+    Keep the user/controls RESTART_STEP when it fires at least once with its last write aligned to the
+    final output step; otherwise take n_outputs, which writes exactly one restart at that step.
+    '''
+    return restart_step if (0 < restart_step <= n_outputs and n_outputs % restart_step == 0) else n_outputs
+
+
+class CGYRO(GKRunControl, SIMtools.mitim_simulation, SIMplot.GKplotting):
 
     # Opts CGYRO into persisting slurm-submission metadata (jobid, remote
     # folder, retrieval plan) whenever run_type='submit' is used, so a later
     # PORTALS restart can re-attach to the in-flight job rather than resubmit.
-    _submission_metadata_filename = "cgyro_submission.json"
+    _submission_metadata_filename = markers.CGYRO_SUBMISSION
 
-    # Per-task inspection for `check(custom_checker=...)`. Picked up by
-    # transport_cgyro.py via `getattr(gk_object, '_custom_check_callback', None)`
-    # so the generic gyrokinetic_model evaluator stays code-agnostic (GX etc.
-    # simply get None and skip). The wrapper runs the detector (prints + returns
-    # structured rows) and then dispatches to the auto-resubmit orchestrator,
-    # which is a no-op unless the user has opted in via `auto_resubmit_settings`.
-    _custom_check_callback = staticmethod(cgyro_per_task_callback)
+    # Restart blob the PORTALS warm-start chain (restart_from_cases) stages, retrieved per rho as
+    # bin.cgyro.restart_<rho:.4f> (cgyro_restart.RestartChain)
+    _warm_start_file = "bin.cgyro.restart"
+    # Set by the PORTALS evaluator when restart_from_cases reads this run's restart files back (_restart_retrieval)
+    keep_warm_start_file = False
 
     def __init__(
         self,
@@ -527,69 +301,18 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
 
         # Transient state used by run() to feed preprocess_options into _run_prepare()
         self._preprocess_options = None
+        self._extra_point_n = None
 
-        def code_call(folder, p, n=1, additional_command="", **kwargs):
-            # MPI layout is resolved centrally in SLURMtools so the invented
-            # knobs (full-node MPI on GPU machines, MPS sharing) live in one
-            # place instead of being duplicated here and in code_slurm_settings.
-            from mitim_tools.misc_tools import SLURMtools
-            resolved = SLURMtools.resolve(code='cgyro', allocation={'resources_per_call': int(n)}, verbose=False)
-            mpi = resolved.mpi
-
-            # Export OMP_NUM_THREADS + OMP_STACKSIZE BEFORE the cgyro launch so every
-            # MPI rank inherits them. Without OMP_NUM_THREADS the OpenMPI launcher
-            # prints "could not find environment variable OMP_NUM_THREADS" and the
-            # CGYRO launcher's NUMA→GPU binding (driven by -numa/-mpinuma) silently
-            # collapses — all ranks end up on GPU 0 and OOM. OMP_STACKSIZE=1G is
-            # the GACODE-recommended default for GPU offload kernels; too small and
-            # the first large-grid kernel segfaults.
-            omp_prefix = (
-                f"export OMP_NUM_THREADS={mpi['nomp']}\n"
-                f"export OMP_STACKSIZE=1G\n"
-            )
-            if mpi.get("numa") is not None:
-                cgyro_cmd = (omp_prefix +
-                             f"cgyro -e {folder} -n {mpi['n']} -nomp {mpi['nomp']} "
-                             f"-numa {mpi['numa']} -mpinuma {mpi['mpinuma']} "
-                             f"-p {p} {additional_command}")
-            else:
-                cgyro_cmd = (omp_prefix +
-                             f"cgyro -e {folder} -n {mpi['n']} -nomp {mpi['nomp']} "
-                             f"-p {p} {additional_command}")
-
-            # Post-CGYRO: drop a warm-start bin.cgyro.restart that the run did
-            # not overwrite, so the retrieval tarball doesn't ferry back an
-            # unchanged blob we already have locally. The "did this run write
-            # it?" baseline is a marker file touched by this script right
-            # before launching CGYRO: a restart newer than the marker was
-            # written during the run -> keep; older or equal (staged before
-            # the run, not rewritten) -> delete. Do NOT use out.cgyro.info as
-            # the baseline: CGYRO appends its EXIT line to it at the END of
-            # the run, so its mtime postdates the restart write and that
-            # comparison deletes every legitimately fresh restart.
-            # No-op when either file is absent (e.g. CGYRO crashed at init
-            # or the run didn't use a warm-start at all). Wrapped in a
-            # block so the slurm_array additional_command's trailing newline
-            # doesn't break chaining.
-            restart_path = f"{p}/{folder}/bin.cgyro.restart"
-            marker_path = f"{p}/{folder}/.mitim_run_started"
-            marker_cmd = f'touch "{marker_path}"'
-            cleanup_cmd = (
-                f'if [ -f "{restart_path}" ] && [ -f "{marker_path}" ] && '
-                f'[ ! "{restart_path}" -nt "{marker_path}" ]; then '
-                f'rm -f "{restart_path}"; fi; rm -f "{marker_path}"'
-            )
-
-            return marker_cmd + "\n" + cgyro_cmd.rstrip("\n") + "\n" + cleanup_cmd + "\n"
-
-        # On GPU machines, always use a job array so each radius gets its own GPU allocation.
-        _cgyro_machine_settings = CONFIGread.machineSettings(code='cgyro')
-        _force_submission_type = 'slurm_array' if (_cgyro_machine_settings.get('gpus_per_node') or 0) > 0 else None
+        # On SLURM machines, always use a job array so each radius gets its own allocation: its GPUs on
+        # GPU machines, its whole nodes on CPU-only machines (a nonlinear CPU radius takes one or more
+        # full nodes). allocation['submission_type'] still overrides it, and machines without SLURM
+        # run bash regardless (SLURMtools.resolve).
+        _force_submission_type = 'slurm_array'
 
         self.run_specifications = {
             'code': 'cgyro',
             'input_file': 'input.cgyro',
-            'code_call': code_call,
+            'code_call': self.code_call,
             'control_function': GACODEdefaults.addCGYROcontrol,
             'controls_file': 'input.cgyro.controls',
             'state_converter': 'to_cgyro',
@@ -598,6 +321,28 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
             'default_cores': 16,  # Default cores to use in the simulation
             'output_class': CGYROutils.CGYROoutput,
             'force_submission_type': _force_submission_type,
+            # Interrupted-run rescue (SIMtools._rescue_interrupted_runs): with both the
+            # restart blob and out.cgyro.tag present, re-running `cgyro -e` in the same
+            # folder continues the time integration (restart_flag=1) for MAX_TIME more
+            # a/cs from the tag time (out.cgyro.tag: line 1 i_current, line 2 t_current).
+            'rescue_spec': {'required': ['bin.cgyro.restart', 'out.cgyro.tag'], 'progress_file': 'out.cgyro.tag', 'progress_line': 2, 'time_key': 'MAX_TIME',
+                            # RESTART_STEP was sized for the full MAX_TIME, so it has to follow the trim
+                            # (and be excluded from the identity md5, like MAX_TIME, for the next rescue)
+                            'after_trim': self._restart_step_after_trim,
+                            'checksum_ignore': ['MAX_TIME', 'RESTART_STEP'],
+                            'report_files': ['out.cgyro.time', 'bin.cgyro.ky_flux', 'bin.cgyro.restart', 'out.cgyro.tag'],
+                            # a radius continued in place is guarded like a fresh one
+                            'keep_staged': [CostGuard.FILE, CostGuard.SCRIPT],
+                            # a Cash-Karp abort the guard did not accept would abort again from the same restart
+                            'held_marker': markers.ABORT_TAG,
+                            # a tag or blob broken by a failed restart write is repaired at launch
+                            # (cgyro_restart_validate.sh): read the time that repair resumes from
+                            'progress_cmd': functools.partial(_watchdog.restart_validate, apply=False)},
+            # A radius is only 'done' if CGYRO wrote its EXIT line (files exist from step 1 on)...
+            'completion_marker': markers.CGYRO_COMPLETION,
+            # ...or the watchdog stopped it past min_time. Optional, never mandatory: a run that ends
+            # by itself never writes this file.
+            'completion_alt_file': markers.BUDGET_TAG,
         }
         
         print("\n-----------------------------------------------------------------------------------------")
@@ -624,9 +369,7 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
             "out.cgyro.version",
         ]
 
-        self.output_files_simulation["complete_base"] = self.output_files_simulation["minimal_base"] + [
-            "mitim.out",
-        ]
+        self.output_files_simulation["complete_base"] = list(self.output_files_simulation["minimal_base"])
 
         # Best-effort retrievals: tarred if present, absence logged once (no
         # 60s retry, no cold-start trigger). Two groups:
@@ -645,6 +388,7 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
             "bin.cgyro.kxky_n",
             "bin.cgyro.kxky_phi",
             "bin.cgyro.kxky_v",
+            markers.BUDGET_TAG,
         ]
 
         # Nonlinear sim
@@ -680,13 +424,37 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
         }
         
 
-    # Thin wrapper: capture preprocess_options and delegate to the generic run()
-    def run(self, *args, preprocess_options=None, **kwargs):
-        self._preprocess_options = preprocess_options
-        try:
-            return super().run(*args, **kwargs)
-        finally:
-            self._preprocess_options = None
+    @staticmethod
+    def _allocation_cpus_per_node():
+        '''Per-node CPU count of the allocation (first entry of SLURM_JOB_CPUS_PER_NODE, e.g. "128(x5)" -> 128).'''
+        raw = os.environ.get("SLURM_JOB_CPUS_PER_NODE", "")
+        digits = "".join(ch for ch in raw.split("(")[0].split(",")[0] if ch.isdigit())
+        return int(digits) if digits else 1
+
+    def code_call(self, folder, p, n=1, additional_command="", watchdog=None, resolved=None):
+        '''
+        Bash body of one radial call, in the shape SIMtools' JobScript builders ask for
+        (`code_call(folder=..., n=..., p=...)`).
+        watchdog: Watchdog mode for this launch; None takes it from load_balance.
+        resolved: an already-resolved SLURMtools allocation, when the caller has one.
+        '''
+        body = CgyroLaunchBody(folder, p, n=n, additional_command=additional_command,
+                               resolved=resolved, cpus_per_node=self._allocation_cpus_per_node(),
+                               omp_threads_cpu=(getattr(self, "_allocation", None) or {}).get("omp_threads_cpu"))
+        guard = getattr(self, "_cost_guard", None)
+        return body.build(Watchdog.from_load_balance(
+            f"{p}/{folder}", getattr(self, "_load_balance", None), mode=watchdog, template=self._WALL_BUDGET_WATCHDOG,
+            guard=guard is not None and guard.enabled))
+
+    def _restart_retrieval(self, only_minimal_files):
+        '''
+        A minimal retrieval (keep_files "none"/"pickle") skips the restart blob (~0.7 GB per radius on Perlmutter
+        grids) unless a PORTALS warm-start chain reads it back locally (keep_warm_start_file). Rescue, requeue
+        resumes and mitim_kill_cgyro only use the copy in the remote scratch.
+        '''
+        if only_minimal_files and not self.keep_warm_start_file:
+            restart = (self._warm_start_file, f"{self._warm_start_file}.flag")
+            self.output_files_simulation["optional"] = [f for f in self.output_files_simulation["optional"] if f not in restart]
 
     # Redefine to raise warning and allow selection of output files
     def _run_prepare(
@@ -724,15 +492,18 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
             self.output_files_simulation["minimal"] = copy.deepcopy(self.output_files_simulation["minimal_nonlinear"])
         # Optional-retrieval set is the same for linear and nonlinear.
         self.output_files_simulation["optional"] = copy.deepcopy(self.output_files_simulation["optional_base"])
+        self._restart_retrieval(kwargs.get("only_minimal_files", False))
 
         # Pre-process BOX_SIZE / N_RADIAL from local equilibrium if requested.
         # Model yaml (input.cgyro.models.yaml) can supply per-model defaults;
         # user-supplied self._preprocess_options override on a per-key basis.
+        # fft_friendly / fft_tol only tune the preprocessing: alone they do not switch it on
+        # (a model without preprocess_options, e.g. "Linear", keeps its KY / BOX_SIZE / N_RADIAL).
         from mitim_tools.gacode_tools.utils import GACODEdefaults
         model_preprocess = GACODEdefaults.getCGYROpreprocessDefaults(kwargs.get("code_settings"))
         user_preprocess = getattr(self, "_preprocess_options", None) or {}
         merged_preprocess = {**model_preprocess, **user_preprocess}
-        if merged_preprocess:
+        if model_preprocess or set(user_preprocess) - {'fft_friendly', 'fft_tol'}:
             saved_preprocess = getattr(self, "_preprocess_options", None)
             self._preprocess_options = merged_preprocess
             try:
@@ -773,19 +544,14 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
 
     def _enforce_toroidals_per_proc(self, extraOptions, allocation, code_settings=None):
         """
-        CGYRO distributes N_TOROIDAL across MPI ranks (= resources_per_call GPUs).
+        CGYRO distributes N_TOROIDAL across MPI ranks (= resources_per_call GPUs on GPU
+        machines; resources_per_call / omp_threads_cpu on CPU-only machines).
         Each rank holds N_TOROIDAL/resources toroidal modes, so TOROIDALS_PER_PROC
         must be a multiple of that ratio. If the user's value is incompatible (or
-        missing), coerce it to the minimum valid value and warn.
-
-        Resolution order for N_TOROIDAL / TOROIDALS_PER_PROC mirrors the one
-        _run_prepare applies when materializing input.cgyro:
-            inputs_files[rho].controls       (base input.cgyro.controls)
-                ->  input.cgyro.models.yaml[code_settings]   (e.g. Nonlinear sets N_TOROIDAL=12)
-                ->  extraOptions             (user/per-rho override)
+        missing), coerce it to the preferred valid value and warn. A rank count that no
+        TOROIDALS_PER_PROC can fit to the velocity/configuration grid raises instead (CPU and GPU).
         """
         from mitim_tools.misc_tools import SLURMtools
-        from mitim_tools.gacode_tools.utils import GACODEdefaults
 
         allocation = allocation or {}
         default_rpc = SLURMtools.CODE_HINTS.get('cgyro', {}).get("default_resources_per_call", 1)
@@ -793,24 +559,32 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
         if resources_per_call <= 0:
             return extraOptions
 
-        # Start from the per-rho controls snapshot (input.cgyro.controls) and,
-        # if a code_settings label was provided, layer the yaml overrides on top
-        # so we see the same N_TOROIDAL that will be written to disk.
-        controls = {}
-        if self.rhos is not None and len(self.rhos) > 0:
-            controls = dict(self.inputs_files[self.rhos[0]].controls)
-        if code_settings is not None:
-            try:
-                controls = GACODEdefaults.addCGYROcontrol(code_settings)
-            except Exception as e:
-                print(
-                    f"\t- [preprocess] Could not resolve code_settings={code_settings!r} "
-                    f"against input.cgyro.models.yaml ({e}); falling back to controls file only",
-                    typeMsg="w",
-                )
+        # Ranks per node (one MPI rank per GPU for CGYRO). Only used to keep the nonlinear
+        # all-to-all on-node; if the machine block cannot be read we fall back to a value
+        # that makes the locality preference a no-op.
+        try:
+            machine = CONFIGread.machineSettings(code='cgyro')
+            gpus_per_node = int(machine.get("gpus_per_node") or 0)
+            cores_per_node = int(machine.get("cores_per_node") or 0)
+            on_cpu = gpus_per_node == 0
+        except Exception:
+            gpus_per_node, cores_per_node, on_cpu = 0, 0, False
+        if on_cpu:
+            # CPU-only machine: resources_per_call is cores, split into ranks x omp_threads_cpu threads
+            nomp = max(1, int(allocation.get("omp_threads_cpu") or 1))
+            n_ranks = resources_per_call // nomp
+            if n_ranks <= 0:
+                return extraOptions   # SLURMtools.resolve rejects this layout with its own error
+            ranks_per_node = min(n_ranks, cores_per_node // nomp) if cores_per_node >= nomp else n_ranks
+            ranks_txt = f"resources_per_call={resources_per_call} / omp_threads_cpu={nomp} = {n_ranks} MPI ranks"
+        else:
+            n_ranks = resources_per_call
+            ranks_per_node = min(resources_per_call, gpus_per_node) if gpus_per_node > 0 else resources_per_call
+            ranks_txt = f"resources_per_call={resources_per_call}"
 
-        n_tor_src = extraOptions.get('N_TOROIDAL', controls.get('N_TOROIDAL', 1))
-        n_tor_list = [int(v) for v in n_tor_src] if isinstance(n_tor_src, (list, np.ndarray)) else [int(n_tor_src)]
+        resolved = _ResolvedControls(self, extraOptions, code_settings)
+        n_tor_src = resolved.get('N_TOROIDAL', 1)
+        n_tor_list = [int(v) for v in n_tor_src] if resolved.is_list(n_tor_src) else [int(n_tor_src)]
 
         # Single toroidal mode (e.g. linear single-ky runs): the only valid toroidal
         # split is one mode per process. This is a normal configuration, not a
@@ -820,7 +594,7 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
             if 'TOROIDALS_PER_PROC' in extraOptions:
                 return extraOptions
             extraOptions = copy.deepcopy(extraOptions)
-            extraOptions['TOROIDALS_PER_PROC'] = [1] * len(n_tor_list) if isinstance(n_tor_src, (list, np.ndarray)) else 1
+            extraOptions['TOROIDALS_PER_PROC'] = [1] * len(n_tor_list) if resolved.is_list(n_tor_src) else 1
             print(
                 f"\t- [preprocess] N_TOROIDAL=1 (single toroidal mode); setting TOROIDALS_PER_PROC=1 "
                 f"(resources_per_call={resources_per_call} rank(s) parallelize the radial/velocity grid)",
@@ -828,17 +602,79 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
             )
             return extraOptions
 
+        self._warn_self_connected_modes(resolved, n_tor_list)
+
         # CGYRO aborts at startup unless the MPI rank count (= resources_per_call) is a
         # multiple of the number of toroidal groups, N_TOROIDAL/TOROIDALS_PER_PROC (which
         # also requires TOROIDALS_PER_PROC to divide N_TOROIDAL). The smallest valid
         # TOROIDALS_PER_PROC maximizes toroidal parallelism (leftover rank multiplicity
         # goes to the velocity/radial decomposition); TOROIDALS_PER_PROC=N_TOROIDAL (a
         # single group) is always valid, so a solution always exists.
-        def _is_valid(nt, tpp):
-            return tpp > 0 and nt % tpp == 0 and resources_per_call % (nt // tpp) == 0
+        def _is_valid(nt, tpp, ranks=n_ranks):
+            return tpp > 0 and nt % tpp == 0 and ranks % (nt // tpp) == 0
 
-        def _smallest_valid(nt):
-            return next(tpp for tpp in range(1, nt + 1) if _is_valid(nt, tpp))
+        # CGYRO's process grid is n_proc = n_proc_1 x n_toroidal_procs, where
+        # n_toroidal_procs = N_TOROIDAL/TOROIDALS_PER_PROC and n_proc_1 splits nc and nv
+        # (cgyro_mpi_grid.F90:57,233-236). n_toroidal_procs is the size of the nonlinear
+        # all-to-all communicator, and MPI_RANK_ORDER=2 (CGYRO's default) makes that
+        # communicator rank-contiguous -- so holding it to one node's worth of ranks keeps
+        # the all-to-all on-node. Picking the smallest valid TOROIDALS_PER_PROC maximizes it
+        # instead. This only ever bites on multi-node radial calls: when the call fits in one
+        # node, validity already forces n_toroidal_procs <= resources_per_call, so every valid
+        # value is on-node and this rule reduces to taking the smallest valid one.
+        def _grid_allows(nt, tpp, n_radial, ranks=n_ranks):
+            # n_proc_1 > 1 additionally requires n_proc_1 to divide nv and nc, or CGYRO aborts
+            # (cgyro_mpi_grid.F90:240-248). N_SPECIES is not resolved at this point, so require
+            # n_proc_1 | N_ENERGY*N_XI, which is sufficient for nv = N_ENERGY*N_XI*N_SPECIES.
+            n_proc_1 = ranks // (nt // tpp)
+            if n_proc_1 == 1:
+                return True
+            if None in (n_energy, n_xi, n_theta, n_radial):
+                return False
+            return (n_energy * n_xi) % n_proc_1 == 0 and (n_radial * n_theta) % n_proc_1 == 0
+
+        def _preferred_valid(nt, n_radial):
+            valid = [tpp for tpp in range(1, nt + 1) if _is_valid(nt, tpp)]
+            on_node = [tpp for tpp in valid
+                       if (nt // tpp) <= ranks_per_node and _grid_allows(nt, tpp, n_radial)]
+            if on_node:
+                return min(on_node)
+            return _off_node_fallback(nt, n_radial, valid)
+
+        def _off_node_fallback(nt, n_radial, valid):
+            # No on-node candidate. A candidate that passes the grid rule off-node is still fine;
+            # one that fails it makes CGYRO abort at startup, so refuse instead of guessing
+            grid_ok = [tpp for tpp in valid if _grid_allows(nt, tpp, n_radial)]
+            if grid_ok:
+                return min(grid_ok)
+            if None in (n_energy, n_xi, n_theta, n_radial):
+                print(
+                    f"\t- [preprocess] N_ENERGY/N_XI/N_THETA/N_RADIAL not all resolved; cannot check the CGYRO "
+                    f"grid rule for {ranks_txt}, keeping the smallest valid TOROIDALS_PER_PROC={min(valid)}",
+                    typeMsg="w",
+                )
+                return min(valid)
+            nv, nc = n_energy * n_xi, n_radial * n_theta
+            fits = [r for r in range(1, 2 * n_ranks + 1)
+                    if any(_is_valid(nt, t, ranks=r) and _grid_allows(nt, t, n_radial, ranks=r) for t in range(1, nt + 1))]
+            raise ValueError(
+                f"[MITIM] CGYRO cannot run N_TOROIDAL={nt} on {ranks_txt} (n_proc): for every TOROIDALS_PER_PROC, "
+                f"n_proc_1 = n_proc / (N_TOROIDAL/TOROIDALS_PER_PROC) fails to divide nv = N_ENERGY*N_XI = {n_energy}*{n_xi} = {nv} "
+                f"(N_SPECIES not counted) or nc = N_RADIAL*N_THETA = {n_radial}*{n_theta} = {nc}, and CGYRO aborts at startup. "
+                f"Rank counts that fit this grid up to {2 * n_ranks}: {fits} "
+                f"({'resources_per_call = ranks x omp_threads_cpu' if on_cpu else 'resources_per_call = GPUs = ranks'}). "
+                f"Set TOROIDALS_PER_PROC in extraOptions to bypass this check."
+            )
+
+        def _as_int(v):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return None
+
+        n_energy = _as_int(resolved.get('N_ENERGY'))
+        n_xi = _as_int(resolved.get('N_XI'))
+        n_theta = _as_int(resolved.get('N_THETA'))
 
         if any(nt <= 0 for nt in n_tor_list):
             print(
@@ -851,24 +687,22 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
         # (user is overriding on purpose), but warn if CGYRO will reject the combination.
         if 'TOROIDALS_PER_PROC' in extraOptions:
             tpp_user = extraOptions['TOROIDALS_PER_PROC']
-            tpp_user_list = [int(v) for v in tpp_user] if isinstance(tpp_user, (list, np.ndarray)) else [int(tpp_user)] * len(n_tor_list)
+            tpp_user_list = [int(v) for v in tpp_user] if resolved.is_list(tpp_user) else [int(tpp_user)] * len(n_tor_list)
             for nt, tpp in zip(n_tor_list, tpp_user_list):
                 if not _is_valid(nt, tpp):
                     print(
                         f"\t- [preprocess] User-supplied TOROIDALS_PER_PROC={tpp} is incompatible with "
-                        f"N_TOROIDAL={nt} and resources_per_call={resources_per_call} "
+                        f"N_TOROIDAL={nt} and {ranks_txt} "
                         f"(MPI ranks must be a multiple of N_TOROIDAL/TOROIDALS_PER_PROC); CGYRO may abort",
                         typeMsg="w",
                     )
             return extraOptions
 
         extraOptions = copy.deepcopy(extraOptions)
-        tpp_src = controls.get('TOROIDALS_PER_PROC', 1)
-        tpp_list = [int(v) for v in tpp_src] if isinstance(tpp_src, (list, np.ndarray)) else [int(tpp_src)] * len(n_tor_list)
+        tpp_list, tpp_src = resolved.as_list('TOROIDALS_PER_PROC', n=len(n_tor_list), cast=int, default=1)
 
         # Broadcast a scalar N_TOROIDAL to match a per-rho TOROIDALS_PER_PROC list.
-        if len(n_tor_list) == 1 and len(tpp_list) > 1:
-            n_tor_list = n_tor_list * len(tpp_list)
+        n_tor_list = _ResolvedControls.broadcast(n_tor_list, len(tpp_list))
         if len(tpp_list) != len(n_tor_list):
             print(
                 f"\t- [preprocess] TOROIDALS_PER_PROC length {len(tpp_list)} mismatches "
@@ -877,60 +711,80 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
             )
             return extraOptions
 
-        coerced = [
-            tpp if _is_valid(nt, tpp) else _smallest_valid(nt)
-            for tpp, nt in zip(tpp_list, n_tor_list)
-        ]
+        # N_RADIAL is per-rho (set by _apply_cgyro_preprocessing, which runs before this),
+        # while N_TOROIDAL is usually a scalar from the model yaml. Broadcast the length-1
+        # lists up to the longest so a per-rho N_RADIAL still reaches _grid_allows; if the
+        # lengths are genuinely incompatible, drop N_RADIAL rather than guess (which makes
+        # _grid_allows conservative and falls back to the smallest valid value).
+        nr_src = resolved.get('N_RADIAL')
+        nr_list = [_as_int(v) for v in nr_src] if resolved.is_list(nr_src) else [_as_int(nr_src)]
+        n_rho = max(len(n_tor_list), len(nr_list))
+        if len(n_tor_list) == 1:
+            n_tor_list = n_tor_list * n_rho
+            tpp_list = _ResolvedControls.broadcast(tpp_list, n_rho)
+        nr_list = _ResolvedControls.broadcast(nr_list, n_rho)
+        if not (len(n_tor_list) == len(tpp_list) == len(nr_list) == n_rho):
+            n_tor_list = n_tor_list[:1] * n_rho if len(n_tor_list) == 1 else n_tor_list
+            nr_list = [None] * len(n_tor_list)
+
+        coerced = [_preferred_valid(nt, nr) for nt, nr in zip(n_tor_list, nr_list)]
 
         if coerced != tpp_list:
+            n_groups = [nt // tpp for nt, tpp in zip(n_tor_list, coerced)]
             print(
-                f"\t- [preprocess] TOROIDALS_PER_PROC adjusted from {tpp_list} to {coerced} so that "
-                f"MPI ranks ({resources_per_call}) are a multiple of N_TOROIDAL/TOROIDALS_PER_PROC",
-                typeMsg="w",
+                f"\t- [preprocess] TOROIDALS_PER_PROC {tpp_list} -> {coerced} "
+                f"(MPI ranks {n_ranks}, {ranks_per_node} per node; toroidal groups "
+                f"{n_groups}, which sets the size of the nonlinear all-to-all)",
+                typeMsg="i",
             )
 
         # Preserve scalar shape if the caller originally gave a scalar and all coerced match.
-        if not isinstance(tpp_src, (list, np.ndarray)) and len(set(coerced)) == 1:
+        if not resolved.is_list(tpp_src) and len(set(coerced)) == 1:
             extraOptions['TOROIDALS_PER_PROC'] = coerced[0]
         else:
             extraOptions['TOROIDALS_PER_PROC'] = coerced
 
         return extraOptions
 
+    def _warn_self_connected_modes(self, resolved, n_tor_list):
+        """
+        Nonlinear multi-mode runs: warn, per radius, when a simulated toroidal mode connects to itself after
+        one poloidal turn (CGYROutils.self_connected_modes) on the BOX_SIZE / N_RADIAL / N_TOROIDAL that will
+        be written (preprocessing result or values set by hand in extraOptions). Changes nothing.
+        """
+        box_list, _ = resolved.as_list('BOX_SIZE', cast=int)
+        nr_list, _ = resolved.as_list('N_RADIAL', cast=int)
+        if box_list is None or nr_list is None or int(resolved.get('NONLINEAR_FLAG', 0)) != 1:
+            return
+        n_rho = max(len(self.rhos), len(box_list), len(nr_list), len(n_tor_list))
+        grids = zip(*(resolved.broadcast(v, n_rho) for v in (box_list, nr_list, n_tor_list)))
+        for i, (box, nr, nt) in enumerate(grids):
+            closed = CGYROutils.self_connected_modes(box, nr, nt)
+            if not closed:
+                continue
+            where = f"rho={self.rhos[i]:.4f}" if len(self.rhos) == n_rho else f"radius #{i}"
+            print(
+                f"\t- [preprocess] {where}: BOX_SIZE={box} and N_RADIAL={nr} (N_RADIAL/BOX_SIZE={nr / box:g}) make toroidal "
+                f"mode(s) n={closed} of N_TOROIDAL={nt} (ky = n*KY) connect to themselves after one poloidal turn (CGYRO "
+                f"links radial index ir to ir +- n*BOX_SIZE modulo N_RADIAL at the ends of the field line), so the flux of "
+                f"those modes can be set by the grid and not by the plasma. No simulated mode closes on itself once "
+                f"N_RADIAL/BOX_SIZE >= N_TOROIDAL.",
+                typeMsg="w",
+            )
+
     def _enforce_print_step(self, extraOptions, code_settings=None):
         """
         Set PRINT_STEP so that DELTA_T * PRINT_STEP == 1.0 (PRINT_STEP integer).
-        DELTA_T resolves through the same layering _run_prepare applies:
-            inputs_files[rho].controls  ->  input.cgyro.models.yaml[code_settings]  ->  extraOptions
         If the user explicitly sets PRINT_STEP in extraOptions, it is respected.
         """
-        from mitim_tools.gacode_tools.utils import GACODEdefaults
-
         if 'PRINT_STEP' in extraOptions:
             return extraOptions
 
-        controls = {}
-        if self.rhos is not None and len(self.rhos) > 0:
-            controls = dict(self.inputs_files[self.rhos[0]].controls)
-        if code_settings is not None:
-            try:
-                controls = GACODEdefaults.addCGYROcontrol(code_settings)
-            except Exception as e:
-                print(
-                    f"\t- [preprocess] Could not resolve code_settings={code_settings!r} "
-                    f"against input.cgyro.models.yaml ({e}); falling back to controls file only",
-                    typeMsg="w",
-                )
-
-        dt_src = extraOptions.get('DELTA_T', controls.get('DELTA_T', None))
-        if dt_src is None:
+        resolved = _ResolvedControls(self, extraOptions, code_settings)
+        dt_list, dt_src = resolved.as_list('DELTA_T')
+        if dt_list is None:
             return extraOptions
 
-        dt_list = (
-            [float(v) for v in dt_src]
-            if isinstance(dt_src, (list, np.ndarray))
-            else [float(dt_src)]
-        )
         if any(dt <= 0 for dt in dt_list):
             print(
                 f"\t- [preprocess] DELTA_T={dt_list} contains non-positive values; leaving PRINT_STEP as-is",
@@ -942,7 +796,7 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
         print_steps = [max(1, int(round(1.0 / dt))) for dt in dt_list]
 
         extraOptions = copy.deepcopy(extraOptions)
-        if not isinstance(dt_src, (list, np.ndarray)) and len(set(print_steps)) == 1:
+        if not resolved.is_list(dt_src) and len(set(print_steps)) == 1:
             extraOptions['PRINT_STEP'] = print_steps[0]
         else:
             extraOptions['PRINT_STEP'] = print_steps
@@ -956,52 +810,18 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
 
     def _enforce_restart_step(self, extraOptions, code_settings=None):
         """
-        Ensure CGYRO writes a restart by the end of the run. The restart trigger
-        inside cgyro_restart.F90 is `mod(i_time, restart_step*print_step) == 0`,
-        with i_time running 1..n_time and n_time = nint(MAX_TIME/DELTA_T). So the
-        firing condition requires RESTART_STEP*PRINT_STEP <= n_time, i.e.
-        RESTART_STEP <= n_outputs = floor(n_time / PRINT_STEP).
-
-        To guarantee exactly one restart by end-of-run, we set RESTART_STEP equal
-        to n_outputs (this divides itself and fires at i_time = n_outputs*PRINT_STEP,
-        the last output step within n_time).
-        If the user's controls-file / yaml value is already <= n_outputs and
-        divides it evenly, we keep it; otherwise we coerce to n_outputs.
-
-        Resolution order matches _run_prepare:
-            inputs_files[rho].controls  ->  input.cgyro.models.yaml[code_settings]  ->  extraOptions
+        Ensure CGYRO writes a restart by the end of the run: RESTART_STEP is coerced to the number of
+        data outputs within MAX_TIME (see _restart_outputs / _coerced_restart_step), unless the
+        controls-file / yaml value already divides it.
         If the user explicitly sets RESTART_STEP in extraOptions, it is respected.
         """
-        import math
-        from mitim_tools.gacode_tools.utils import GACODEdefaults
-
         if 'RESTART_STEP' in extraOptions:
             return extraOptions
 
-        controls = {}
-        if self.rhos is not None and len(self.rhos) > 0:
-            controls = dict(self.inputs_files[self.rhos[0]].controls)
-        if code_settings is not None:
-            try:
-                controls = GACODEdefaults.addCGYROcontrol(code_settings)
-            except Exception as e:
-                print(
-                    f"\t- [preprocess] Could not resolve code_settings={code_settings!r} "
-                    f"against input.cgyro.models.yaml ({e}); falling back to controls file only",
-                    typeMsg="w",
-                )
-
-        def _as_list(key):
-            src = extraOptions.get(key, controls.get(key, None))
-            if src is None:
-                return None, None
-            if isinstance(src, (list, np.ndarray)):
-                return [float(v) for v in src], src
-            return [float(src)], src
-
-        dt_list, dt_src = _as_list('DELTA_T')
-        ps_list, ps_src = _as_list('PRINT_STEP')
-        mt_list, mt_src = _as_list('MAX_TIME')
+        resolved = _ResolvedControls(self, extraOptions, code_settings)
+        dt_list, dt_src = resolved.as_list('DELTA_T')
+        ps_list, ps_src = resolved.as_list('PRINT_STEP')
+        mt_list, mt_src = resolved.as_list('MAX_TIME')
 
         if dt_list is None or ps_list is None or mt_list is None:
             return extraOptions
@@ -1012,11 +832,8 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
             )
             return extraOptions
 
-        # Broadcast to common length.
         n = max(len(dt_list), len(ps_list), len(mt_list))
-        def _bcast(lst):
-            return lst * n if len(lst) == 1 else lst
-        dt_list, ps_list, mt_list = _bcast(dt_list), _bcast(ps_list), _bcast(mt_list)
+        dt_list, ps_list, mt_list = (_ResolvedControls.broadcast(x, n) for x in (dt_list, ps_list, mt_list))
         if not (len(dt_list) == len(ps_list) == len(mt_list) == n):
             print(
                 "\t- [preprocess] DELTA_T/PRINT_STEP/MAX_TIME length mismatch; leaving RESTART_STEP as-is",
@@ -1024,38 +841,19 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
             )
             return extraOptions
 
-        # Last firing opportunity within the run: CGYRO's time loop runs
-        # i_time = 1..n_time with n_time = nint(MAX_TIME/DELTA_T) and writes the
-        # restart when mod(i_time, RESTART_STEP*PRINT_STEP) == 0, so the value
-        # must satisfy RESTART_STEP*PRINT_STEP <= n_time. The previous
-        # ceil(MAX_TIME/(DELTA_T*PRINT_STEP)) overshoots n_time whenever the
-        # ratio is non-integer (e.g. DELTA_T=0.006) and the restart never fired.
-        n_outputs = [
-            max(1, int(round(mt / dt)) // int(round(ps)))
-            for dt, ps, mt in zip(dt_list, ps_list, mt_list)
-        ]
+        n_outputs = [_restart_outputs(mt, dt, ps) for dt, ps, mt in zip(dt_list, ps_list, mt_list)]
 
-        rs_src = extraOptions.get('RESTART_STEP', controls.get('RESTART_STEP', 0))
-        rs_list = (
-            [int(v) for v in rs_src]
-            if isinstance(rs_src, (list, np.ndarray))
-            else [int(rs_src)] * n
-        )
+        rs_list, rs_src = resolved.as_list('RESTART_STEP', n=n, cast=int, default=0)
+        if rs_list is None:
+            rs_list, rs_src = [0] * n, 0
         if len(rs_list) != n:
             rs_list = rs_list + [rs_list[-1]] * (n - len(rs_list)) if len(rs_list) < n else rs_list[:n]
 
-        # Keep the user/controls value if it is a valid divisor of n_outputs
-        # (fires at least once, with the last write aligned to the final output
-        # step); otherwise coerce to n_outputs so a single restart is written
-        # at the last output step within MAX_TIME.
-        coerced = [
-            rs if (0 < rs <= no and no % rs == 0) else no
-            for rs, no in zip(rs_list, n_outputs)
-        ]
+        coerced = [_coerced_restart_step(rs, no) for rs, no in zip(rs_list, n_outputs)]
 
         extraOptions = copy.deepcopy(extraOptions)
         # Preserve scalar shape if inputs were all scalar and all coerced agree.
-        scalars = not any(isinstance(x, (list, np.ndarray)) for x in (dt_src, ps_src, mt_src, rs_src))
+        scalars = not any(_ResolvedControls.is_list(x) for x in (dt_src, ps_src, mt_src, rs_src))
         if scalars and len(set(coerced)) == 1:
             extraOptions['RESTART_STEP'] = coerced[0]
         else:
@@ -1069,14 +867,47 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
         )
         return extraOptions
 
+    @staticmethod
+    def _restart_step_after_trim(text, remaining):
+        """
+        Re-derive RESTART_STEP for the shortened run of a rescued radius (rescue_spec
+        'after_trim' hook). _enforce_restart_step sized RESTART_STEP from the FULL
+        MAX_TIME, so once the rescue trims MAX_TIME to what is left the trigger
+        mod(i_time, RESTART_STEP*PRINT_STEP) == 0 with i_time = 1..nint(MAX_TIME/DELTA_T)
+        can no longer fire: the continuation writes no checkpoint and mitim_kill_cgyro's
+        watchdog (which waits on out.cgyro.tag) blocks on that radius.
+
+        Same coercion as _enforce_restart_step, on n_outputs of the remaining window.
+        Returns (text, note appended to the [rescue] log line); unchanged when the keys
+        are missing from the staged input.
+        """
+        import re
+
+        def _value(key):
+            m = re.search(rf"^{key}\s*=\s*(\S+)", text, flags=re.M)
+            return m, (float(m.group(1)) if m else None)
+
+        m_rs, rs = _value('RESTART_STEP')
+        _, dt = _value('DELTA_T')
+        _, ps = _value('PRINT_STEP')
+        if m_rs is None or not dt or not ps:
+            return text, ""
+
+        rs = int(rs)
+        new_rs = _coerced_restart_step(rs, _restart_outputs(remaining, dt, ps))
+        if new_rs == rs:
+            return text, ""
+        return text[:m_rs.start(1)] + f"{new_rs}" + text[m_rs.end(1):], f", RESTART_STEP {rs} -> {new_rs}"
+
     def _apply_cgyro_preprocessing(self, extraOptions):
         """
         Compute BOX_SIZE and N_RADIAL per rho from the caller-provided
         ky_min plus Q, S, RMIN from self.inputs_files[rho], and inject them
         (along with KY=ky_min) into a copy of extraOptions as per-rho arrays.
+        fft_friendly is off unless given (the PORTALS namelist template sets it to true).
         """
 
-        allowed_keys = {'ky_min', 'L_x', 'N_radial', 'min_box_size'}
+        allowed_keys = {'ky_min', 'L_x', 'N_radial', 'min_box_size', 'fft_friendly', 'fft_tol'}
         opts = dict(self._preprocess_options) if self._preprocess_options else {}
         unknown = set(opts) - allowed_keys
         if unknown:
@@ -1088,6 +919,8 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
         L_x           = opts.get('L_x', 90.0)
         N_radial      = opts.get('N_radial', 256)
         min_box_size  = opts.get('min_box_size', 100)
+        fft_friendly  = opts.get('fft_friendly', False)
+        fft_tol       = opts.get('fft_tol', 0.06)
 
         extraOptions = copy.deepcopy(extraOptions)
 
@@ -1123,6 +956,8 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
                 L_x=L_x,
                 N_radial=N_radial,
                 min_box_size=min_box_size,
+                fft_friendly=fft_friendly,
+                fft_tol=fft_tol,
             )
 
             print(
@@ -1147,6 +982,7 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
         tmin_is_rel = True,
         minimal = False,
         last_tmin_for_linear = True,
+        input_gacode = None,  # State to take the physical units from when CGYRO did not write them (PROFILE_MODEL=1)
         **kwargs
     ):
 
@@ -1155,6 +991,8 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
             tmin_is_rel = tmin_is_rel,
             minimal = minimal,
             last_tmin_for_linear = last_tmin_for_linear,
+            input_gacode = input_gacode,
+            state_for_units = input_gacode,
             **kwargs)
 
     def read_linear_scan(
@@ -1303,7 +1141,13 @@ class CGYRO(SIMtools.mitim_simulation, SIMplot.GKplotting):
             BD
             """
         )
-      
+
+        # One "Averaging" figure per case: window selection diagnostics of the primary fluxes
+        for i, label in enumerate(labels):
+            if hasattr(self.results[label], 'averaging'):
+                fig = self.fn.add_figure(label=f"Averaging, {label}")
+                self.results[label].averaging.plot(fig=fig, color=GRAPHICStools.listColors()[i % len(GRAPHICStools.listColors())], label_plot=label)
+
         create_ballooning = False
         for label in labels:
             if 'phi_ballooning' in self.results[label].__dict__:

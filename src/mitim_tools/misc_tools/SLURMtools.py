@@ -25,11 +25,14 @@ The resolver is the single place where:
 Callers pass the user-facing `allocation` dict:
 
     {'resources_per_call': int,   # parallelism unit per radial call
-                                  # (CPU cores for TGLF/NEO, GPUs for CGYRO/GX)
+                                  # (CPU cores for TGLF/NEO and for CGYRO on CPU-only
+                                  #  machines, GPUs for CGYRO/GX on GPU machines)
      'minutes': int,              # wall-clock
-     'mem': str|None}             # sbatch --mem string, optional
+     'mem': str|None,             # sbatch --mem string, optional
+     'omp_threads_cpu': int|None} # CGYRO on CPU-only machines: OMP threads per MPI rank (default 1)
 """
 
+import os
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -51,7 +54,7 @@ CODE_HINTS = {
                                      # rank scaling in _resolve_mpi_layout, resources_per_call=2
                                      # → mpi.n=4 / nomp=16 / numa=4 / mpinuma=1.
     "gx":    {"default_resources_per_call": 4,  "uses_gpu": True,  "full_node_mpi": False,
-              "fixed_mem": "100GB", "gpus_per_task": 1, "requires_gpu": True},
+              "fixed_mem": "100GB", "gpus_per_task": 1, "requires_gpu": True, "array_only": True},
     # Add others (tgyro, ...) here as they adopt the resolver.
 }
 
@@ -95,10 +98,12 @@ def resolve(
     code : str
         Code name ('tglf', 'neo', 'cgyro', ...). Used to look up CODE_HINTS.
     allocation : dict | None
-        User-facing knobs: {'resources_per_call', 'minutes', 'mem'}. `None` → defaults.
+        User-facing knobs: {'resources_per_call', 'minutes', 'mem', 'omp_threads_cpu'}. `None` → defaults.
         `resources_per_call` is the unit of parallelism per radial call — CPU cores
-        for CPU codes (TGLF/NEO), GPUs for GPU codes (CGYRO/GX). The resolver maps
-        it to the right sbatch flag and logs the mapping.
+        for CPU codes (TGLF/NEO), GPUs for GPU codes (CGYRO/GX) on GPU machines, and
+        CPU cores for CGYRO on CPU-only machines (gpus_per_node 0), where
+        `omp_threads_cpu` (default 1) splits them into ranks x threads. The resolver
+        maps it to the right sbatch flag and logs the mapping.
     n_rhos : int
         Number of radial locations per subfolder.
     n_subfolders : int
@@ -138,9 +143,21 @@ def resolve(
     # caller passed a raw dict (tests) or a typed MachineConfig (real runs).
     cores_per_node = int(machine_settings.get("cores_per_node") or 0)
     gpus_per_node = int(machine_settings.get("gpus_per_node") or 0)
-    code_cores_per_mpi = hints.get("cores_per_mpi")
+    # OMP threads per MPI rank. The cores_per_mpi hint is a GPU value (16 cores feeding each GPU
+    # rank); a full-node MPI code on a CPU-only machine takes allocation['omp_threads_cpu'] instead
+    cpu_mpi = hints["full_node_mpi"] and gpus_per_node == 0
+    if cpu_mpi:
+        code_cores_per_mpi = int(allocation.get("omp_threads_cpu") or 1)
+    else:
+        code_cores_per_mpi = hints.get("cores_per_mpi")
+        if hints["full_node_mpi"] and allocation.get("omp_threads_cpu") and verbose:
+            from mitim_tools.misc_tools.LOGtools import printMsg as _print
+            _print(f"\t- {code}: allocation['omp_threads_cpu'] is ignored on GPU machines (threads per rank = {code_cores_per_mpi})", typeMsg="w")
     machine_slurm = machine_settings.get("slurm", {}) or {}
-    has_slurm = bool(machine_slurm.get("partition"))
+    # Any non-empty slurm block makes the machine SLURM-capable (same rule as
+    # FARMINGtools.mitim_job). `partition` is optional: NERSC Perlmutter selects
+    # queues with --qos/--constraint only, and used to fall through to bash mode here.
+    has_slurm = bool(machine_slurm)
 
     # --- User knobs ---------------------------------------------------------
     resources_per_call = int(allocation.get("resources_per_call", hints["default_resources_per_call"]))
@@ -155,6 +172,10 @@ def resolve(
         submission_type = "bash"
     elif force_submission_type is not None:
         submission_type = force_submission_type
+    elif hints.get("array_only"):
+        # GX: concurrent radii in one allocation all land on GPU 0 (cudaSetDevice(iproc % nGPUs)
+        # with iproc = 0 in every run), so each radius gets its own array element.
+        submission_type = "slurm_array"
     else:
         # Heuristic: if all radii fit in one node's capacity, use standard;
         # otherwise use an array. For GPU codes the capacity is GPUs/node.
@@ -165,13 +186,20 @@ def resolve(
             submission_type = "slurm_array"
 
     # --- MPI layout (consumed by code_call) --------------------------------
-    mpi = _resolve_mpi_layout(hints, resources_per_call, cores_per_node, gpus_per_node, code_cores_per_mpi)
+    mpi = _resolve_mpi_layout(hints, resources_per_call, cores_per_node, gpus_per_node, code_cores_per_mpi,
+                              submission_type=submission_type)
 
     # --- Bash concurrency (non-SLURM mode) ---------------------------------
     concurrency = 1
     if submission_type == "bash":
         # Cap based on local cores (or GPU count for GPU codes).
         local_capacity = gpus_per_node if (hints["uses_gpu"] and gpus_per_node > 0) else cores_per_node
+        # Driver launched inside a multi-node SLURM allocation (salloc/sbatch): full-node
+        # GPU codes launch each radial call as its own srun step (pinned to one node in
+        # code_call), so the usable capacity is the whole allocation, not one node.
+        n_alloc_nodes = int(os.environ.get("SLURM_JOB_NUM_NODES") or 1)
+        if hints["uses_gpu"] and hints["full_node_mpi"] and gpus_per_node > 0 and n_alloc_nodes > 1:
+            local_capacity *= n_alloc_nodes
         if local_capacity <= 0:
             local_capacity = resources_per_call  # last resort: one at a time
         concurrency = max(1, local_capacity // max(1, resources_per_call))
@@ -217,7 +245,7 @@ def resolve(
             code_cores_per_mpi=code_cores_per_mpi,
             n_rhos=n_rhos,
             n_subfolders=n_subfolders,
-            array_list=array_list,
+            array_list=array_list, max_concurrent_calls=allocation.get('max_concurrent_calls'),
         )
 
         # Explicit user override for --exclusive (e.g. force whole-node
@@ -230,7 +258,7 @@ def resolve(
 
     # --- One log line documenting the abstract → native mapping ------------
     if verbose:
-        _log_mapping(code, hints, resources_per_call, submission_type, sbatch, gpus_per_node)
+        _log_mapping(code, hints, resources_per_call, submission_type, sbatch, gpus_per_node, mpi=mpi)
 
     return ResolvedAllocation(
         use_slurm=use_slurm,
@@ -246,7 +274,8 @@ def resolve(
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _resolve_mpi_layout(hints, resources_per_call, cores_per_node, gpus_per_node, code_cores_per_mpi=None):
+def _resolve_mpi_layout(hints, resources_per_call, cores_per_node, gpus_per_node, code_cores_per_mpi=None,
+                        submission_type=None):
     """MPI parameters that the per-code `code_call` needs.
 
     GPU/full-node-MPI (CGYRO): one MPI rank per requested GPU, one rank per
@@ -261,41 +290,110 @@ def _resolve_mpi_layout(hints, resources_per_call, cores_per_node, gpus_per_node
         rpc=1 -> n=1 / nomp=16 / numa=1 / mpinuma=1
         rpc=2 -> n=2 / nomp=16 / numa=2 / mpinuma=1
         rpc=4 -> n=4 / nomp=16 / numa=4 / mpinuma=1   (full-node, 1 rank/GPU)
+
+    CPU/full-node-MPI (CGYRO on gpus_per_node 0): resources_per_call is CPU cores per radial
+    call, `code_cores_per_mpi` the OMP threads per rank (allocation['omp_threads_cpu'], default 1):
+
+        n = resources_per_call // nomp,  nodes = resources_per_call // cores_per_node (whole nodes
+        when the call exceeds one node), numa = mpinuma = None (no -numa/-mpinuma on the cgyro line)
+
+    Concrete on engaging CPU (cores=64): rpc=128, nomp=1 -> n=128 / nodes=2; on Perlmutter CPU
+    (cores=128): rpc=2048, nomp=4 -> n=512 / nodes=16. In bash mode a call never spans nodes (no
+    host placement on CPU), so nodes=1 and an oversized call only oversubscribes (resolve warns).
     """
+    if hints["full_node_mpi"] and gpus_per_node == 0:
+        return _resolve_mpi_layout_cpu(resources_per_call, cores_per_node, code_cores_per_mpi,
+                                       multi_node=(submission_type != "bash"))
     if hints["uses_gpu"] and hints["full_node_mpi"] and gpus_per_node > 0 and cores_per_node > 0:
-        n_ranks = max(1, min(int(resources_per_call), gpus_per_node))
+        rpc = max(1, int(resources_per_call))
         nomp = int(code_cores_per_mpi) if code_cores_per_mpi else max(1, cores_per_node // gpus_per_node)
-        return {
-            "n": n_ranks,
-            "nomp": nomp,
-            "numa": n_ranks,
-            "mpinuma": 1,
-        }
-    return {"n": resources_per_call, "nomp": 1, "numa": None, "mpinuma": None}
+        if rpc <= gpus_per_node:
+            # Sub-node or single full node: one rank per GPU, one NUMA per rank
+            return {"n": rpc, "nomp": nomp, "numa": rpc, "mpinuma": 1, "nodes": 1}
+        # Multi-node radial call (e.g. 48 GPUs = 12 Perlmutter nodes): whole nodes only.
+        # `-numa` is NUMAs (= GPUs) active per node, so nodes = n / numa.
+        if rpc % gpus_per_node != 0:
+            raise ValueError(
+                f"[MITIM] resources_per_call={rpc} GPUs exceeds one node ({gpus_per_node} GPUs) "
+                f"and is not a multiple of it; use a whole number of nodes (e.g. {gpus_per_node * (rpc // gpus_per_node + 1)})"
+            )
+        return {"n": rpc, "nomp": nomp, "numa": gpus_per_node, "mpinuma": 1, "nodes": rpc // gpus_per_node}
+    return {"n": resources_per_call, "nomp": 1, "numa": None, "mpinuma": None, "nodes": 1}
+
+
+def _resolve_mpi_layout_cpu(resources_per_call, cores_per_node, nomp=None, multi_node=True):
+    """CPU full-node-MPI layout (see _resolve_mpi_layout): ranks x OMP threads over whole nodes."""
+    rpc = max(1, int(resources_per_call))
+    nomp = max(1, int(nomp or 1))
+    if rpc % nomp != 0:
+        raise ValueError(
+            f"[MITIM] resources_per_call={rpc} CPU cores is not a multiple of omp_threads_cpu={nomp}; "
+            f"every MPI rank needs {nomp} cores (e.g. resources_per_call={nomp * (rpc // nomp + 1)})"
+        )
+    n = rpc // nomp
+    if not multi_node or cores_per_node <= 0 or rpc <= cores_per_node:
+        return {"n": n, "nomp": nomp, "numa": None, "mpinuma": None, "nodes": 1}
+    # Multi-node radial call (e.g. 2048 cores = 16 Perlmutter CPU nodes): whole nodes only,
+    # with the same number of ranks on every node
+    if rpc % cores_per_node != 0:
+        raise ValueError(
+            f"[MITIM] resources_per_call={rpc} CPU cores exceeds one node ({cores_per_node} cores) "
+            f"and is not a multiple of it; use a whole number of nodes (e.g. {cores_per_node * (rpc // cores_per_node + 1)})"
+        )
+    if cores_per_node % nomp != 0:
+        raise ValueError(
+            f"[MITIM] omp_threads_cpu={nomp} does not divide cores_per_node={cores_per_node}; a multi-node "
+            f"radial call needs the same number of ranks on every node"
+        )
+    return {"n": n, "nomp": nomp, "numa": None, "mpinuma": None, "nodes": rpc // cores_per_node}
 
 
 def _fill_sbatch_layout(sbatch, *, submission_type, hints, resources_per_call,
                         cores_per_node, gpus_per_node, code_cores_per_mpi,
-                        n_rhos, n_subfolders, array_list):
+                        n_rhos, n_subfolders, array_list, max_concurrent_calls=None):
     """Populate nodes/ntasks/cpus-per-task/gpus-per-node etc. using native names."""
     if hints["uses_gpu"] and hints["full_node_mpi"] and gpus_per_node > 0:
         # CGYRO GPU path: 1 MPI rank per requested GPU. ntasks-per-node tracks
         # n_gpus_requested so ntasks × cpus-per-task = the actual CPU slice
         # that matches the cgyro `-n × -nomp` layout.
-        n_gpus_requested = max(1, min(int(resources_per_call), gpus_per_node))
+        n_gpus_requested = max(1, min(int(resources_per_call), gpus_per_node))   # GPUs (= ranks) per node
+        n_nodes_per_call = max(1, int(resources_per_call) // gpus_per_node)      # whole nodes per radial call (multi-node)
         omp_per_task = int(code_cores_per_mpi) if code_cores_per_mpi else (
             cores_per_node // gpus_per_node if cores_per_node else 1)
 
         if submission_type == "slurm_standard":
             n_radii = n_rhos * n_subfolders
-            sbatch["ntasks"] = n_gpus_requested * n_radii
+            sbatch["ntasks"] = n_gpus_requested * n_nodes_per_call * n_radii
+            if n_nodes_per_call > 1:
+                sbatch["nodes"] = n_nodes_per_call * n_radii
         elif submission_type == "slurm_array":
-            sbatch["nodes"] = 1
+            sbatch["nodes"] = n_nodes_per_call
             sbatch["ntasks-per-node"] = n_gpus_requested
             sbatch["array"] = ",".join(array_list or [])
+            if max_concurrent_calls:
+                sbatch["array_limit"] = int(max_concurrent_calls)   # sbatch --array=...%N
 
         sbatch["cpus-per-task"] = omp_per_task
         sbatch["gpus-per-node"] = n_gpus_requested
+
+    elif hints["full_node_mpi"] and gpus_per_node == 0:
+        # CGYRO CPU path: resources_per_call = CPU cores per radial call, split into MPI ranks
+        # (ntasks) x OMP threads (cpus-per-task = nomp), so ntasks x cpus-per-task = the cores
+        # of the cgyro `-n x -nomp` layout. No GPUs requested.
+        mpi = _resolve_mpi_layout_cpu(resources_per_call, cores_per_node, code_cores_per_mpi)
+        n_nodes_per_call = mpi["nodes"]
+        if submission_type == "slurm_standard":
+            n_radii = n_rhos * n_subfolders
+            sbatch["ntasks"] = mpi["n"] * n_radii
+            if n_nodes_per_call > 1:
+                sbatch["nodes"] = n_nodes_per_call * n_radii
+        elif submission_type == "slurm_array":
+            sbatch["nodes"] = n_nodes_per_call
+            sbatch["ntasks-per-node"] = mpi["n"] // n_nodes_per_call
+            sbatch["array"] = ",".join(array_list or [])
+            if max_concurrent_calls:
+                sbatch["array_limit"] = int(max_concurrent_calls)   # sbatch --array=...%N
+        sbatch["cpus-per-task"] = mpi["nomp"]
 
     elif hints["uses_gpu"]:
         # GX-style GPU codes: one MPI rank per GPU; resources_per_call = GPUs per
@@ -307,10 +405,14 @@ def _fill_sbatch_layout(sbatch, *, submission_type, hints, resources_per_call,
             sbatch["ntasks"] = resources_per_call * n_rhos * n_subfolders
         elif submission_type == "slurm_array":
             sbatch["ntasks"] = resources_per_call
+            if gpus_per_node and resources_per_call <= gpus_per_node:
+                sbatch["nodes"] = 1   # keep the ranks of one radius on one node
             sbatch["array"] = ",".join(array_list or [])
+            if max_concurrent_calls:
+                sbatch["array_limit"] = int(max_concurrent_calls)   # sbatch --array=...%N
 
     else:
-        # CPU codes (TGLF / NEO / CPU-CGYRO). One resource == one CPU core.
+        # CPU codes (TGLF / NEO). One resource == one CPU core.
         if submission_type == "slurm_standard":
             sbatch["ntasks"] = n_rhos * n_subfolders
         elif submission_type == "slurm_array":
@@ -319,11 +421,18 @@ def _fill_sbatch_layout(sbatch, *, submission_type, hints, resources_per_call,
         sbatch["cpus-per-task"] = resources_per_call
 
 
-def _log_mapping(code, hints, resources_per_call, submission_type, sbatch, gpus_per_node=0):
+def _log_mapping(code, hints, resources_per_call, submission_type, sbatch, gpus_per_node=0, mpi=None):
     """One-line explainer at resolve time — makes the CPU-vs-GPU unit obvious."""
     try:
         from mitim_tools.misc_tools.LOGtools import printMsg as _print
     except Exception:
+        return
+    if hints.get("full_node_mpi") and gpus_per_node == 0 and mpi is not None:
+        # CPU full-node MPI (CGYRO on a CPU-only machine): cores = nodes x ranks/node x threads/rank
+        nodes = mpi.get("nodes", 1)
+        mode = "bash" if submission_type == "bash" else submission_type
+        _print(f"\t- {code}: resources_per_call={resources_per_call} CPU cores per radial call → {nodes} node(s) × "
+               f"{mpi['n'] // nodes} MPI rank(s)/node × {mpi['nomp']} OMP thread(s)/rank ({mode})", typeMsg="i")
         return
     if submission_type == "bash":
         # Only call it a GPU unit when the machine actually has GPUs; a local

@@ -1,32 +1,40 @@
 import os
+import re
+import json
 import math
 import subprocess
 import scipy
 import numpy as np
 from pathlib import Path
-import statsmodels.api as sm
 import matplotlib.pyplot as plt
 from mitim_tools.misc_tools import IOtools
+from mitim_tools.simulation_tools.gk_control import markers
 from mitim_tools.simulation_tools import SIMtools
-from mitim_tools.misc_tools.LOGtools import printMsg as print
+from mitim_tools.simulation_tools.utils.GKaveraging import GKaverager, PRIMARY_CHANNELS, apply_ac, _grab_ncorrelation, resolve_fixed_tmin  # noqa: F401 (apply_ac/_grab_ncorrelation re-exported for callers)
+from mitim_tools.misc_tools.LOGtools import printMsg as print, InteractiveTerminalError
 try:
     from pygacode.cgyro.data_plot import cgyrodata_plot
     from pygacode import gacodefuncs
 except ModuleNotFoundError:
     print("\t- Could not find pygacode module in this environment. Please install it if you need CGYRO capabilities", typeMsg='w')
 from IPython import embed
-import pandas as pd
 
 
-def _resolve_rho_star_norm_from_input_gacode(folder, roa, max_parents=3):
+def _resolve_gb_units_from_input_gacode(folder, roa, max_parents=3, input_gacode=None):
     """
-    PROFILE_MODEL=1 CGYRO runs (the MITIM default) write rho_star_norm=0.0 to
-    out.cgyro.info because the dimensional anchor (T_e[keV], B_unit[T], a[m])
-    isn't supplied. If a dimensional input.gacode is sitting alongside the run
-    (or in any of its parent folders up to `max_parents`), interpolate
-    derived["rho_sa"] from it at the simulation's r/a (= cgyrodata.rmin) and
-    return that value -- mathematically identical to what CGYRO would have
-    computed under PROFILE_MODEL=2 with the same dimensional inputs.
+    PROFILE_MODEL=1 CGYRO runs (the MITIM default) write rho_star_norm, q_gb_norm,
+    gamma_gb_norm and pi_gb_norm = 0.0 to out.cgyro.equilibrium because the
+    dimensional anchor (T_e[keV], n_e, B_unit[T], a[m]) isn't supplied. If a
+    dimensional input.gacode is sitting alongside the run (or in any of its parent
+    folders up to `max_parents`; `input.gacode_torun`, the state a standalone MITIM
+    run was prepared from, counts too), interpolate the gyroBohm units of that state
+    at the simulation's r/a (= cgyrodata.rmin) and return them -- the same
+    quantities CGYRO would have computed under PROFILE_MODEL=2 with the same
+    dimensional inputs (cgyro_make_profiles.F90: deuterium reference mass, B_unit, a):
+        rho_sa  rho_s/a              [-]
+        q_gb    n_e T_e c_s rho_sa^2 [MW/m^2]
+        g_gb    n_e c_s rho_sa^2     [1E20/s/m^2]  (CGYRO's gamma_gb_norm is in 1E19/s/m^2)
+        pi_gb   n_e T_e a rho_sa^2   [J/m^2]
 
     Caveat the caller is expected to surface to the user: the dimensionless
     inputs in input.cgyro (T_e/T_norm, n_e/n_norm, gradients, nu, ...) are not
@@ -34,23 +42,26 @@ def _resolve_rho_star_norm_from_input_gacode(folder, roa, max_parents=3):
     For PORTALS that consistency holds by construction; for ad-hoc
     `mitim_plot_cgyro <folder>` use it's the user's responsibility.
 
-    Returns: (rho_star_norm, source_path) or (None, None) if no readable
+    `input_gacode` (a file given explicitly, e.g. `read(input_gacode=...)`) is used before
+    searching next to the run.
+
+    Returns: (dict of the four units, source_path) or (None, None) if no readable
     input.gacode is found.
     """
     folder = Path(folder)
     candidates = [folder] + list(folder.parents)[:max_parents]
-    for d in candidates:
-        f = d / "input.gacode"
+    files = ([Path(input_gacode)] if input_gacode is not None else []) + [d / name for d in candidates for name in ("input.gacode", "input.gacode_torun")]
+    for f in files:
         if not f.exists():
             continue
         try:
             from mitim_tools.gacode_tools import PROFILEStools
             profiles = PROFILEStools.gacode_state(str(f))
             roa_grid = profiles.profiles["rmin(m)"] / profiles.profiles["rmin(m)"][-1]
-            rho_sa = float(np.interp(roa, roa_grid, profiles.derived["rho_sa"]))
-            return rho_sa, f
+            units = {k: float(np.interp(roa, roa_grid, np.abs(profiles.derived[k]))) for k in ("rho_sa", "q_gb", "g_gb", "pi_gb")}
+            return units, f
         except Exception as e:
-            print(f"\t- Found {f} but could not derive rho_s/a from it ({type(e).__name__}: {e}); skipping", typeMsg='w')
+            print(f"\t- Found {f} but could not derive the gyroBohm units from it ({type(e).__name__}: {e}); skipping", typeMsg='w')
             continue
     return None, None
 
@@ -63,6 +74,8 @@ def compute_box_and_nradial(
     L_x=90.0,
     N_radial=256,
     min_box_size=100,
+    fft_friendly=False,
+    fft_tol=0.06,
 ):
     """
     Pick CGYRO BOX_SIZE and N_RADIAL from local equilibrium quantities.
@@ -75,6 +88,10 @@ def compute_box_and_nradial(
     rmin is r/a (i.e., the CGYRO RMIN parameter), ky_min is the CGYRO KY
     parameter (k_theta * rho_s at the surface). Returns (BOX_SIZE, N_RADIAL)
     as Python ints.
+
+    fft_friendly (default False: the plain recipe above): move the pair to the nearest
+    one whose radial FFT length is fast (see fft_friendly_grid); fft_tol is the largest
+    relative change allowed in box length and in kx_max.
     """
 
     # Only the magnitude of the magnetic shear sets the box-length scale:
@@ -114,7 +131,77 @@ def compute_box_and_nradial(
         r_test += 1
     n_radial_out = int(r_test * box_size)
 
+    if fft_friendly:
+        box_size, n_radial_out = fft_friendly_grid(box_size, n_radial_out, tol=fft_tol)
+
     return int(box_size), n_radial_out
+
+
+def _is_smooth(n, max_prime=7):
+    for p in (2, 3, 5, 7):
+        if p > max_prime:
+            break
+        while n % p == 0:
+            n //= p
+    return n == 1
+
+
+def fft_friendly_grid(box_size, n_radial, tol=0.06, max_prime=7):
+    """
+    Nearest (BOX_SIZE, N_RADIAL) to the given pair whose nonlinear radial FFT length is fast.
+
+    CGYRO's radial FFT has 3*N_RADIAL/2 points and CGYRO flags any prime factor above 7
+    ("WARNING: large prime factor" in out.cgyro.info). Such lengths cost ~20% more per radius on
+    GPUs (cuFFT). Because N_RADIAL is a multiple of BOX_SIZE, a BOX_SIZE with a large prime
+    (31, 38=2*19, ...) can only be fixed by moving BOX_SIZE itself.
+
+    Candidates keep N_RADIAL even and a multiple of BOX_SIZE, and change the box length
+    (L_x/rho_s = BOX_SIZE/(KY*|s|), so proportional to BOX_SIZE) and kx_max (proportional to
+    (N_RADIAL/2-1)/BOX_SIZE) by at most `tol` each. The pair with the smallest worst-case change
+    wins; ties go to the smaller N_RADIAL, then to more factors of 2. A pair that is already fast,
+    or has no candidate within `tol`, is returned unchanged.
+    """
+    box_size, n_radial = int(box_size), int(n_radial)
+    if n_radial % 2 == 0 and _is_smooth(3 * n_radial // 2, max_prime):
+        return box_size, n_radial
+
+    kx0 = (n_radial / 2 - 1) / box_size
+    best = None
+    for b in range(max(1, math.floor(box_size * (1 - tol))), math.ceil(box_size * (1 + tol)) + 1):
+        for n in range(b, 2 * n_radial + 1, b):
+            if n % 2 or not _is_smooth(3 * n // 2, max_prime):
+                continue
+            dev = round(max(abs(b / box_size - 1), abs(((n / 2 - 1) / b) / kx0 - 1)), 9)
+            if dev > tol:
+                continue
+            key = (dev, n, -(n & -n))
+            if best is None or key < best[0]:
+                best = (key, b, n)
+
+    if best is None:
+        print(f"\t\t* BOX_SIZE={box_size} N_RADIAL={n_radial}: radial FFT length {3 * n_radial // 2} has a prime "
+              f"factor > {max_prime} and no fast grid lies within {tol:.0%} in box length and kx_max; kept", typeMsg="w")
+        return box_size, n_radial
+
+    _, b, n = best
+    print(f"\t\t* FFT-friendly grid: BOX_SIZE {box_size} -> {b}, N_RADIAL {n_radial} -> {n} "
+          f"(radial FFT {3 * n_radial // 2} -> {3 * n // 2}; box length {b / box_size - 1:+.1%}, "
+          f"kx_max {((n / 2 - 1) / b) / kx0 - 1:+.1%})", typeMsg="i")
+    return b, n
+
+
+def self_connected_modes(box_size, n_radial, n_toroidal):
+    """
+    Toroidal mode indices n in 1..N_TOROIDAL-1 (ky = n*KY) that connect to themselves after one poloidal turn.
+
+    At the ends of the field line CGYRO connects radial index ir to ir +- n*BOX_SIZE modulo N_RADIAL
+    (cgyro_rhs.F90: itorbox = itor*box_size*sign_qs, modulo(ir +- itorbox - 1, n_radial)). Mode n therefore
+    visits N_RADIAL / gcd(N_RADIAL, n*BOX_SIZE) radial indices, one per poloidal turn; when that count is 1
+    its parallel domain is a single turn that closes on itself. With N_RADIAL = r*BOX_SIZE the count is
+    r / gcd(r, n), so no simulated mode closes on itself once r >= N_TOROIDAL.
+    """
+    box_size, n_radial = int(box_size), int(n_radial)
+    return [n for n in range(1, int(n_toroidal)) if n_radial // math.gcd(n_radial, n * box_size) == 1]
 
 
 class CGYROlinear_scan:
@@ -170,9 +257,12 @@ class CGYROlinear_scan:
         
 
 class CGYROoutput(SIMtools.GACODEoutput):
-    def __init__(self, folder, suffix = None, tmin=0.0, tmin_is_rel=True, minimal=False, last_tmin_for_linear=True, **kwargs):
+    def __init__(self, folder, suffix = None, tmin=0.0, tmin_is_rel=True, minimal=False, last_tmin_for_linear=True, averaging=None, state_for_units=None, **kwargs):
         '''
-        tmin sets the left edge of the window used for signal analysis.
+        state_for_units: input.gacode file to take the gyroBohm units from when CGYRO did not write them
+          (PROFILE_MODEL=1), before searching next to the run. CGYRO.read(input_gacode=...) sets it.
+
+        tmin sets the left edge of the window used for signal analysis (averaging method "fixed").
           tmin >= 0                    : absolute time (a/cs).
           tmin <  0, tmin_is_rel=True  : fraction of the total simulation time
                                          counted from the end. e.g. tmin=-0.25
@@ -180,11 +270,17 @@ class CGYROoutput(SIMtools.GACODEoutput):
           tmin <  0, tmin_is_rel=False : absolute offset (a/cs) from the end.
                                          e.g. tmin=-200 -> the last 200 a/cs
                                          of the run (self.tmin = t[-1] - 200).
+        averaging: dict selecting how the saturated window and the uncertainties are obtained,
+          e.g. {'method': 'fixed' | 'quends' | 'howard_gkav', 'quends': {...}}. See GKaveraging.py.
+          The fixed window above is the default and the fallback of the other methods.
+          Linear runs always use the last time point.
         '''
         
         super().__init__()
+        self._averaging_options = {'method': 'fixed', **(averaging or {})}
 
         self.folder = folder
+        self.suffix_read = suffix
         
         if isinstance(self.folder, str):
             self.folder = Path(self.folder)
@@ -196,6 +292,11 @@ class CGYROoutput(SIMtools.GACODEoutput):
         # --------------------------------------------------------------
 
         self._read_timing(suffix)
+
+        # CGYRO version line (timestamp [gacode hash [date]][platform][tag]); always in the minimal retrieval
+        candidates = ([self.folder / f"out.cgyro.version{suffix}"] if suffix else []) + [self.folder / "out.cgyro.version"]
+        version_file = next((f for f in candidates if f.exists()), None)
+        self.cgyro_version = version_file.read_text().strip() if version_file is not None else ""
 
         # --------------------------------------------------------------
         # Read inputs
@@ -254,16 +355,8 @@ class CGYROoutput(SIMtools.GACODEoutput):
         
         self.t = self.cgyrodata.tnorm
         
-        if tmin >= 0.0:
-            self.tmin = tmin
-        elif tmin_is_rel:
-            self.tmin = self.t[-1] + tmin * (self.t[-1] - self.t[0])
-            print(f"\t- Negative relative tmin provided ({tmin}), setting tmin to {self.tmin:.3f} (last {-tmin*100:.1f}% of run)", typeMsg='i')
-        else:
-            self.tmin = self.t[-1] + tmin
-            print(f"\t- Negative absolute tmin provided ({tmin} a/cs), setting tmin to {self.tmin:.3f} (= t[-1]={self.t[-1]:.3f} + {tmin})", typeMsg='i')
-            if self.tmin < self.t[0]:
-                print(f"\t  Warning: computed tmin ({self.tmin:.3f}) is before the start of the run (t[0]={self.t[0]:.3f}); the full time series will be used", typeMsg='w')
+        self.tmin = resolve_fixed_tmin(self.t, tmin=tmin, tmin_is_rel=tmin_is_rel)
+        self._tmin_fixed_request = (tmin, tmin_is_rel)
         
         self.ky = self.cgyrodata.kynorm
         self.kx = self.cgyrodata.kxnorm
@@ -274,57 +367,67 @@ class CGYROoutput(SIMtools.GACODEoutput):
         else:
             self.theta_stored = np.array([-1+2.0*i/self.cgyrodata.theta_plot for i in range(self.cgyrodata.theta_plot)])
         
+        # GyroBohm units as CGYRO wrote them: Qgb [MW/m^2], Ggb [1E20/s/m^2] (CGYRO's
+        # gamma_gb_norm is in 1E19/s/m^2; converted to the MITIM convention), Pgb [J/m^2]
         self.Qgb = self.cgyrodata.q_gb_norm
-        self.Ggb = self.cgyrodata.gamma_gb_norm
+        self.Ggb = self.cgyrodata.gamma_gb_norm * 1e-1
         self.Pgb = self.cgyrodata.pi_gb_norm
-        
-        # PROFILE_MODEL=1 (MITIM default) leaves rho_star_norm=0 in
-        # out.cgyro.info, which would zero out every fluctuation amplitude at
-        # _process_fluctuations(). If an input.gacode is available alongside
-        # the run, recover rho_star_norm from it at r/a=self.roa. When
-        # PROFILE_MODEL=2 (rho_star_norm already populated) we still cross-
-        # check against input.gacode if present, but always trust CGYRO's own
-        # value as the effective one.
+
+        # PROFILE_MODEL=1 (MITIM default) leaves rho_star_norm and the gyroBohm
+        # units = 0 in out.cgyro.equilibrium, which would zero out every fluctuation
+        # amplitude at _process_fluctuations() and every flux in physical units at
+        # _process_fluxes(). If an input.gacode is available alongside the run,
+        # recover them from it at r/a=self.roa. When PROFILE_MODEL=2 (already
+        # populated) we still cross-check rho_star_norm against input.gacode if
+        # present, but always trust CGYRO's own values as the effective ones.
         rho_star_norm_effective = self.cgyrodata.rho_star_norm
         self._rho_star_norm_source = ('out.cgyro.info', None)
+        gb_units, source = _resolve_gb_units_from_input_gacode(self.folder, float(self.roa), input_gacode=state_for_units)
         if rho_star_norm_effective <= 0.0:
-            rho_sa, source = _resolve_rho_star_norm_from_input_gacode(self.folder, float(self.roa))
-            if rho_sa is not None:
+            if gb_units is not None:
                 print(
-                    f"\t* CGYRO ran with PROFILE_MODEL=1 (rho_star_norm=0 in out.cgyro.info); "
-                    f"computed rho_star_norm={rho_sa:.4e} from {source} at r/a={self.roa:.4f}. "
-                    f"Fluctuation amplitudes use this *computed* rho_star_norm, not a value the simulation itself used "
+                    f"\t* CGYRO ran with PROFILE_MODEL=1 (rho_star_norm=0 and gyroBohm units=0 in its output); "
+                    f"computed rho_star_norm={gb_units['rho_sa']:.4e}, Qgb={gb_units['q_gb']:.4e} MW/m^2 from {source} at r/a={self.roa:.4f}. "
+                    f"Fluctuation amplitudes and fluxes in physical units use these *computed* values, not ones the simulation itself used "
                     f"(input.cgyro dimensionless inputs are assumed consistent with this input.gacode at this radius).",
                     typeMsg='w',
                 )
-                rho_star_norm_effective = rho_sa
+                rho_star_norm_effective = gb_units['rho_sa']
+                self.Qgb, self.Ggb, self.Pgb = gb_units['q_gb'], gb_units['g_gb'], gb_units['pi_gb']
                 self._rho_star_norm_source = ('input.gacode', source)
             else:
                 print(
-                    f"\t* CGYRO ran with PROFILE_MODEL=1 (rho_star_norm=0 in out.cgyro.info) and no input.gacode was found "
-                    f"in {self.folder} or its first 3 parents; fluctuation amplitudes will be zero. "
-                    f"Drop an input.gacode next to the run to recover physical amplitudes.",
+                    f"\t* CGYRO ran with PROFILE_MODEL=1 (rho_star_norm=0 and gyroBohm units=0 in its output) and no input.gacode was found "
+                    f"in {self.folder} or its first 3 parents; fluctuation amplitudes and fluxes in physical units (MW/m^2, J/m^2) will be zero. "
+                    f"Drop an input.gacode next to the run to recover them.",
                     typeMsg='w',
                 )
                 self._rho_star_norm_source = ('zero', None)
-        else:
-            rho_sa, source = _resolve_rho_star_norm_from_input_gacode(self.folder, float(self.roa))
-            if rho_sa is not None:
-                rel_diff = abs(rho_sa - rho_star_norm_effective) / rho_star_norm_effective
-                print(
-                    f"\t* rho_star_norm cross-check at r/a={self.roa:.4f}: "
-                    f"CGYRO (out.cgyro.info)={rho_star_norm_effective:.4e}, "
-                    f"input.gacode ({source})={rho_sa:.4e}, "
-                    f"relative diff={rel_diff*100:.2f}% -- using the CGYRO value.",
-                    typeMsg='i',
-                )
+        elif gb_units is not None:
+            rho_sa = gb_units['rho_sa']
+            rel_diff = abs(rho_sa - rho_star_norm_effective) / rho_star_norm_effective
+            print(
+                f"\t* rho_star_norm cross-check at r/a={self.roa:.4f}: "
+                f"CGYRO (out.cgyro.info)={rho_star_norm_effective:.4e}, "
+                f"input.gacode ({source})={rho_sa:.4e}, "
+                f"relative diff={rel_diff*100:.2f}% -- using the CGYRO value.",
+                typeMsg='i',
+            )
 
         self.artificial_rhos_factor = rho_star_norm_effective / self.cgyrodata.rhonorm
 
         self._process_linear()
 
+        # Fluxes first: the averaging window is selected from Qi/Qe/Ge and then reused by
+        # every other signal (including the fluctuation analysis below)
+        try:
+            self._process_fluxes()
+        except Exception as e:
+                print(f'\t- Error processing fluxes: {e}', typeMsg='w')    
+        self._build_averager()
+
         if (not minimal): # and (self.linear == False):
-            self.cgyrodata.getbigfield()
+            self._read_big_fields()
 
             if 'kxky_phi' in self.cgyrodata.__dict__:
                 try:
@@ -336,14 +439,46 @@ class CGYROoutput(SIMtools.GACODEoutput):
         else:
             print('\t- Minimal mode, skipping fluctuations processing', typeMsg='i')
 
-        try:
-            self._process_fluxes()
-        except Exception as e:
-                print(f'\t- Error processing fluxes: {e}', typeMsg='w')    
-        #self._process_fluxes()        
         self._saturate_signals()
         
         self.remove_symlinks()
+
+    def unnormalize(self, *args, **kwargs):
+        # Physical units are resolved at construction (CGYRO's own, or an input.gacode: see __init__)
+        pass
+
+    # ---- harvest interface (SIMtools.GACODEoutput): inputs are the input.cgyro the trace ran with, fluxes are time averages by self.averaging
+    def harvest_inputs(self):
+        '''Every key of the input.cgyro of this radius (as run: for an in-place continuation MAX_TIME is the remaining time), parsed like TGLF/NEO inputs'''
+        text = _read_run_file(getattr(self, 'folder', None), getattr(self, 'suffix_read', None), 'input.cgyro')
+        return SIMtools.buildDictFromInput(text) if text else None
+
+    def harvest_outputs(self):
+        out = {}
+        for k in ('Qe', 'Qi', 'Ge', 'Mt', 'Se'):
+            for s in ('mean', 'std'):
+                v = getattr(self, f'{k}_{s}', None)
+                if v is not None:
+                    out[f'{k}_{s}'] = float(v)
+        for name, arr in (('mean', 'Gi_all_mean'), ('std', 'Gi_all_std')):
+            vals = getattr(self, arr, None)
+            if vals is not None:
+                for i, v in enumerate(np.atleast_1d(vals)):
+                    out[f'Gi_{i+1}_{name}'] = float(v)
+        out.update(harvest_averaging_fields(self, ('Qe', 'Qi', 'Ge', 'Mt', 'Se')))
+        out.update(harvest_run_fields(self))
+        # Quantities CGYRO derived from the inputs (normalizations, box), never inputs themselves (0 = not computed, e.g. PROFILE_MODEL=1)
+        out.update({f'derived_{k}': float(self.params1D[k]) for k in _HARVEST_DERIVED if k in getattr(self, 'params1D', {})})
+        out['tmax_fluct'] = float(getattr(self, 'tmax_fluct', np.nan))   # only set by the non-minimal read
+        out['linear'] = int(bool(getattr(self, 'linear', False)))
+        return out
+
+    def harvest_provenance(self):
+        return {'averaging': harvest_averaging_provenance(self)}
+
+    def harvest_hash_extra(self):
+        '''A warm-started re-run with identical inputs but a longer trace is a different record'''
+        return {'t_last': float(self.t[-1]) if getattr(self, 't', None) is not None and len(self.t) else None}
 
     def _read_timing(self, suffix=None):
         """
@@ -409,19 +544,85 @@ class CGYROoutput(SIMtools.GACODEoutput):
         if setup_names and len(setup_vals) == len(setup_names):
             self.timing_setup = dict(zip(setup_names, setup_vals))
 
+    def _reconcile_time_vector(self):
+        '''
+        pygacode infers the number of flux moments as size(bin.cgyro.ky_flux) //
+        (records per row * rows of out.cgyro.time). A run continued in place after a
+        kill (rescue) can leave the time file one or two rows longer than the flux
+        binary, which floors that count from 4 to 3 and silently drops the exchange
+        moment (Se). When the two disagree, read only the rows the binary holds:
+        the private read directory gets a trimmed regular copy of out.cgyro.time in
+        place of its link (a bare run folder is never modified, only warned about),
+        and so does every other per-output binary that holds one record per row of
+        out.cgyro.time: bin.cgyro.freq kept 500 records against a ky_flux of 493
+        and pygacode could not reshape it (D_pt03 SR ev3, 2026-10-22).
+        '''
+        d = self.folder_read
+        ftime, fflux, fgrid = d / "out.cgyro.time", d / "bin.cgyro.ky_flux", d / "out.cgyro.grids"
+        if not (ftime.exists() and fflux.exists() and fgrid.exists()):
+            return
+        rows = np.fromfile(ftime, dtype='float', sep=' ')
+        nt = len(rows) // 4
+        n_n, n_species, n_field = np.loadtxt(fgrid)[:3].astype(int)
+        rec = int(n_n * n_species * n_field)
+        size = fflux.stat().st_size
+        # (rows held by the binary) for each precision (4/8 bytes) and moment count (3/4)
+        # that divides the file exactly; the true combination is the one nearest nt
+        cands = [size // (b * rec * m) for b in (4, 8) for m in (3, 4) if size % (b * rec * m) == 0]
+        if nt == 0 or not cands:
+            return
+        nt_eff = min(cands, key=lambda n: abs(n - nt))
+        if nt_eff >= nt:
+            return
+        msg = f"out.cgyro.time has {nt} rows but bin.cgyro.ky_flux holds {nt_eff} (run continued in place after an interruption?)"
+        if self._read_tmpdir is None:
+            print(f"\t- {msg}; reading as is, the flux-moment count may be wrong", typeMsg='w')
+            return
+        print(f"\t- {msg}; reading the first {nt_eff} rows", typeMsg='w')
+        ftime.unlink()
+        np.savetxt(ftime, rows[:4 * nt_eff].reshape(nt_eff, 4), fmt='%.8E')
+        for name in self._PER_OUTPUT_BINARIES:
+            self._trim_binary(d / f"bin.cgyro.{name}", nt, nt_eff)
+
+    # The binaries CGYRO appends one record to at every output, besides ky_flux (as cgyro_inplace_truncate.sh)
+    _PER_OUTPUT_BINARIES = ("ky_cflux", "lky_flux_n", "lky_flux_e", "lky_flux_v", "kxky_n", "kxky_e", "kxky_v", "kxky_phi",
+                            "kxky_apar", "kxky_bpar", "freq", "hb", "phib", "aparb", "bparb")
+
+    @staticmethod
+    def _trim_binary(path, nt, nt_eff):
+        '''Replace the link `path` by a regular copy of its first nt_eff records, when it holds exactly nt of them.'''
+        if not path.exists():
+            return
+        size = path.stat().st_size
+        if size == 0 or size % nt != 0:
+            return
+        with open(path, "rb") as f:
+            head = f.read(size // nt * nt_eff)
+        path.unlink()
+        path.write_bytes(head)
+
     def read_using_cgyroplot(self, folder, suffix):
 
         original_dir = os.getcwd()
         self.temp_links = []
+        self._read_tmpdir = None
+        self.folder_read = Path(folder)
 
         # With job arrays, CGYRO output files for each rho live side-by-side in
         # the parent folder with a per-rho suffix (e.g. out.cgyro.info_0.8519).
-        # pygacode expects canonical names, so we stage symlinks from canonical
-        # -> suffixed for the duration of the read and clean them up after.
+        # pygacode expects canonical names, so we stage symlinks canonical ->
+        # suffixed. They live in a PRIVATE temporary directory (not in the run
+        # folder): two readers of the same folder at once (e.g. the PORTALS
+        # driver and a concurrent mitim_plot_portals) used to create and delete
+        # the same links under each other's feet, and one of them then failed
+        # with a missing out.cgyro.* file (Perlmutter, 2026-09-15).
         if suffix:
             import glob
+            import tempfile
 
             folder_abs = folder.resolve()
+            self._read_tmpdir = tempfile.mkdtemp(prefix=f".mitim_read{suffix}_", dir=folder_abs)
+            self.folder_read = Path(self._read_tmpdir)
             pattern = f"{folder_abs}{os.sep}*{suffix}"
 
             for suffixed_file in glob.glob(pattern):
@@ -429,46 +630,46 @@ class CGYROoutput(SIMtools.GACODEoutput):
                 # Strip suffix only from the basename, and only if it is a true
                 # trailing suffix — avoids collateral damage when the suffix
                 # substring happens to appear elsewhere in the path.
-                if not basename.endswith(suffix):
+                if not basename.endswith(suffix) or os.path.isdir(suffixed_file):
                     continue
-                original_name = os.path.join(folder_abs, basename[:-len(suffix)])
-
-                # Sweep any stale symlink from a previous (possibly crashed)
-                # read so that symlink creation below is idempotent.
-                if os.path.islink(original_name):
-                    try:
-                        os.unlink(original_name)
-                    except OSError:
-                        pass
-
-                # Skip if a real file already sits at the canonical name.
-                if os.path.exists(original_name) and not os.path.islink(original_name):
-                    continue
-
+                link_name = os.path.join(self._read_tmpdir, basename[:-len(suffix)])
                 try:
-                    os.symlink(suffixed_file, original_name)
-                    self.temp_links.append(original_name)
-                    print(f"\t- Created temporary link: {os.path.basename(original_name)} -> {basename}")
+                    os.symlink(suffixed_file, link_name)
+                    self.temp_links.append(link_name)
                 except OSError as e:
                     print(f"\t- Warning: Could not create symlink for {basename}: {e}", typeMsg='w')
+            print(f"\t- Staged {len(self.temp_links)} temporary links for suffix {suffix} in a private read directory")
+
+        self._reconcile_time_vector()
 
         try:
+            if "cgyrodata_plot" not in globals():
+                raise ImportError(
+                    "[MITIM] pygacode is not importable in this environment, so CGYRO outputs cannot be read. "
+                    "Set GACODE_ROOT and source $GACODE_ROOT/shared/bin/gacode_setup (adds $GACODE_ROOT/f2py to PYTHONPATH)."
+                )
             try:
                 print(f"\t- Reading CGYRO data from {folder.resolve()}")
-                cgyrodata = cgyrodata_plot(f"{folder.resolve()}{os.sep}")
+                cgyrodata = cgyrodata_plot(f"{self.folder_read.resolve()}{os.sep}")
             except FileNotFoundError:
                 raise Exception(f"[MITIM] Could not find CGYRO data in {folder.resolve()}. Please check the folder path or run CGYRO first.")
             except Exception as e:
                 print(f"\t- Error reading CGYRO data: {e}")
-                if print('- Could not read data, do you want me to try do "cgyro -t" in the folder?', typeMsg='q'):
+                # Without a terminal to answer (SLURM driver, log redirect) LOGtools refuses to ask: take it
+                # as "no" and raise the read error itself, not InteractiveTerminalError
+                try:
+                    run_cgyro_t = print('- Could not read data, do you want me to try do "cgyro -t" in the folder?', typeMsg='q')
+                except InteractiveTerminalError:
+                    print(f"\t- No interactive terminal to offer `cgyro -t` in {folder.resolve()}; raising the original read error", typeMsg='w')
+                    raise e from None
+                if run_cgyro_t:
                     try:
-                        subprocess.run(["cgyro", "-t"], cwd=str(folder))
+                        subprocess.run(["cgyro", "-t"], cwd=str(self.folder_read))
                     except FileNotFoundError:
                         print("\t- 'cgyro' executable not found in PATH", typeMsg='w')
-                cgyrodata = cgyrodata_plot(f"{folder.resolve()}{os.sep}")
+                cgyrodata = cgyrodata_plot(f"{self.folder_read.resolve()}{os.sep}")
         except Exception:
-            # Guarantee cleanup if the read raises so a subsequent re-read
-            # doesn't trip over stale symlinks.
+            # Guarantee cleanup if the read raises
             self.remove_symlinks()
             raise
         finally:
@@ -477,23 +678,20 @@ class CGYROoutput(SIMtools.GACODEoutput):
         return cgyrodata
 
     def remove_symlinks(self):
-        # Remove temporary symbolic links (idempotent).
-        remaining = []
-        for temp_link in self.temp_links:
-            try:
-                if os.path.islink(temp_link):
-                    os.unlink(temp_link)
-                    print(f"\t- Removed temporary link: {os.path.basename(temp_link)}")
-            except OSError as e:
-                print(f"\t- Warning: Could not remove temporary link {os.path.basename(temp_link)}: {e}", typeMsg='w')
-                remaining.append(temp_link)
-        self.temp_links = remaining
+        # Remove the private read directory with its temporary links (idempotent).
+        tmpdir = getattr(self, "_read_tmpdir", None)
+        if tmpdir is not None and os.path.isdir(tmpdir):
+            import shutil
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            print(f"\t- Removed private read directory ({len(self.temp_links)} temporary links)")
+        self._read_tmpdir = None
+        self.temp_links = []
 
     def _process_linear(self):
 
         # check for convergence 
         self.linear_converged = False
-        info_file = f"{self.folder.resolve()}/out.cgyro.info"
+        info_file = f"{self.folder_read.resolve()}/out.cgyro.info"
         if not os.path.exists(info_file):
             raise FileNotFoundError(f"[MITIM] Could not find CGYRO info file at {info_file}. Please check the folder path or run CGYRO first.")
         else:
@@ -520,6 +718,37 @@ class CGYROoutput(SIMtools.GACODEoutput):
             self.apar_ballooning = self.cgyrodata.aparb     # (ball, time)
             self.bpar_ballooning = self.cgyrodata.bparb     # (ball, time)
             self.theta_ballooning = self.cgyrodata.thetab   # (ball, time)
+
+    def _read_big_fields(self):
+        '''
+        pygacode's getbigfield, tolerant to a run stopped in the middle of an output step.
+        CGYRO writes the moments (n, e, v) and the fields (phi, apar, bpar) before out.cgyro.time,
+        so a job killed while writing may leave some of those files with more time slices than
+        the time vector. Slices beyond out.cgyro.time are dropped (as pygacode's getflux does).
+        '''
+
+        c = self.cgyrodata
+        extract = c.extract
+        moments = ['.cgyro.kxky_n', '.cgyro.kxky_e', '.cgyro.kxky_v']
+        dropped = {}
+
+        def extract_up_to_time_vector(f, cmplx=False):
+            t, fmt, data = extract(f, cmplx=cmplx)
+            size_time_slice = c.n_radial * c.theta_plot * c.n_n * (c.n_species if f in moments else 1)
+            n_written = len(data) // size_time_slice
+            if fmt == 'bin' and n_written > c.n_time:
+                dropped[f'bin{f}'] = n_written - c.n_time
+                data = data[:size_time_slice * c.n_time]
+            return t, fmt, data
+
+        c.extract = extract_up_to_time_vector
+        try:
+            c.getbigfield()
+        finally:
+            del c.extract   # back to pygacode's own method (a local function would not pickle)
+
+        if len(dropped) > 0:
+            print(f'\t- Run stopped while writing an output step: dropped time slices beyond out.cgyro.time ({c.n_time} entries) in {dropped}', typeMsg='w')
 
     def _process_fluctuations(self):
         # Fluctuations (complex numbers)
@@ -634,7 +863,9 @@ class CGYROoutput(SIMtools.GACODEoutput):
 
         # Correlation length
         phi = (abs(self.phi[:,self.ky>0,:])).sum(axis=1) # Sum over toroidal modes n>0
-        phim, _ = apply_ac(self.t,phi,tmin=self.tmin)
+        issues = {}
+        phim, _ = apply_ac(self.t,phi,tmin=self.tmin, issues=issues)
+        self.averaging.note_acf_issues('phi (correlation length)', issues)
         phim = np.append(0, phim)  # Add n=0 mode
         if np.isinf(phim).any() or np.isnan(phim).any():
             print(f"\t- Warning: Correlation length calculation failed due to infinite/nan values. Setting l_corr to NaN.", typeMsg='w')
@@ -829,6 +1060,24 @@ class CGYROoutput(SIMtools.GACODEoutput):
         self.Qi_allMWm2 = self.Qi_all * self.Qgb
         self.MtJm2 = self.Mt * self.Pgb
         
+    def _build_averager(self):
+        '''
+        Selects the saturated window from the primary fluxes (GB) and updates self.tmin to it.
+        Linear runs keep the fixed window (last time point, see __init__).
+        '''
+        options = dict(self._averaging_options)
+        method = options.pop('method')
+        if self.linear and method != 'fixed':
+            print(f"\t- Linear run: averaging method '{method}' ignored, using the last time point", typeMsg='i')
+            method = 'fixed'
+
+        traces = {k: self.__dict__[k] for k in PRIMARY_CHANNELS if k in self.__dict__}
+        tmin, tmin_is_rel = (self.tmin, True) if self.linear else self._tmin_fixed_request
+
+        self.averaging = GKaverager(self.t, traces, method=method, tmin=tmin, tmin_is_rel=tmin_is_rel,
+                                    label=IOtools.clipstr(self.folder) if hasattr(self, 'folder') else '', **options)
+        self.tmin = self.averaging.t_start
+
     def _saturate_signals(self):
         
         # ************************
@@ -922,101 +1171,224 @@ class CGYROoutput(SIMtools.GACODEoutput):
         
         for iflag in flags:
             if iflag in self.__dict__:
-                self.__dict__[iflag+'_mean'], self.__dict__[iflag+'_std'] = apply_ac(
-                        self.t,
+                self.__dict__[iflag+'_mean'], self.__dict__[iflag+'_std'] = self.averaging.mean_std(
                         self.__dict__[iflag],
-                        tmin=self.tmin,
                         label_print=iflag,
                         print_msg=iflag in ['Qi', 'Qe', 'Ge'],
                         )
                 
         for iflag in flags_fluctuations:
             if iflag in self.__dict__:
-                self.__dict__[iflag+'_mean'], self.__dict__[iflag+'_std'] = apply_ac(
-                        self.t,
+                self.__dict__[iflag+'_mean'], self.__dict__[iflag+'_std'] = self.averaging.mean_std(
                         self.__dict__[iflag],
-                        tmin=self.tmin,
                         tmax=self.tmax_fluct,
                         label_print=iflag,
-                        )     
-            
-def _grab_ncorrelation(S, debug=False):
-    # Calculate the autocorrelation function
-    i_acf = sm.tsa.acf(S, nlags=len(S))
+                        )
 
-    if i_acf.min() > 1/np.e:
-        print("Autocorrelation function does not reach 1/e, will use full length of time series for n_corr.", typeMsg='w')
+        self.averaging.report_acf_issues()
 
-    # Calculate how many time slices make the autocorrelation function is 1/e (conventional decorrelation level)
-    icor = np.abs(i_acf-1/np.e).argmin()
-    
-    # Define number of samples
-    n_corr = len(S) / ( 3.0 * icor ) #Define "sample" as 3 x autocor time
-    
-    if debug:
-        fig, ax = plt.subplots()
-        ax.plot(i_acf, '-o', label='ACF')
-        ax.axhline(1/np.e, color='r', linestyle='--', label='1/e')
-        ax.set_xlabel('Lags'); ax.set_xlim([0, icor+20])
-        ax.set_ylabel('ACF')
-        ax.legend()
-        plt.show()
-        embed()
-    
-    return n_corr, icor
 
-def apply_ac(t, S, tmin = 0, tmax = None, label_print = '', print_msg = False, debug=False):
-    
-    it0 = np.argmin(np.abs(t - tmin))
-    it1 = np.argmin(np.abs(t - tmax)) if tmax is not None else len(t)  # If tmax is None, use the full length of t
-    
-    if it1 <= it0:
-        it0 = it1
+def harvest_averaging_fields(obj, names):
+    '''
+    Per-record description of how the fluxes of a CGYRO/GX output were averaged (harvest): the window
+    [avg_tmin, avg_tmax] selected by obj.averaging (GKaverager), its sample count, the output spacing,
+    the averager flag, and per flux the uncertainty diagnostics: ACF estimator -> <flux>_ncorr
+    (effective samples) and <flux>_icor (decorrelation lag, in outputs); QUENDS -> <flux>_ess.
+    '''
+    t = getattr(obj, 't', None)
+    av = getattr(obj, 'averaging', None)
+    out = {'avg_tmin': np.nan, 'avg_tmax': np.nan, 'avg_npoints': np.nan, 'avg_dt': np.nan, 't_last': np.nan, 'avg_flag': ''}
+    if t is None or len(t) == 0:
+        return out
+    out['t_last'] = float(t[-1])
+    out['avg_dt'] = float(np.median(np.diff(t))) if len(t) > 1 else np.nan
+    if av is None:
+        return out
+    out.update({'avg_tmin': float(av.t_start), 'avg_tmax': float(av.t_end), 'avg_npoints': float(av.n_window), 'avg_flag': str(av.flag)})
+    it0 = int(np.argmin(np.abs(np.asarray(t) - av.t_start)))
+    for k in names:
+        S = getattr(obj, k, None)
+        if S is None or np.ndim(S) != 1 or len(S) != len(t):
+            continue
+        if av.uncertainty == 'acf':
+            try:
+                n_corr, icor = _grab_ncorrelation(np.asarray(S, dtype=float)[it0:], issues={})   # already reported by the averager
+                out[f'{k}_ncorr'], out[f'{k}_icor'] = float(n_corr), float(icor)
+            except Exception:
+                pass
+        else:
+            ess = (av.diagnostics.get('stats', {}).get(k, {}) or {}).get('effective_sample_size', None)
+            if ess is not None:
+                out[f'{k}_ess'] = float(ess)
+    return out
 
-    # Calculate the mean and std of the signal after tmin (last dimension is time)
-    S_mean = np.mean(S[..., it0:it1+1], axis=-1)
-    S_std = np.std(S[..., it0:it1+1], axis=-1)
+def harvest_run_fields(obj):
+    '''
+    Per-record history, completion and cost of a CGYRO trace (harvest). A field that cannot be
+    determined is NaN; this never raises.
+      restart_warm         1: the trace started from another run's bin.cgyro.restart without its tag
+                           (CGYRO restart_flag=2, cgyro_init_h.f90: t_current = 0), 0: cold start
+      restart_source_iter  iteration whose restart it started from (restart_sources.json of a PORTALS iteration)
+      restart_t_inherited  [a/cs] simulated time of the parent chain before this trace, summed along the
+                           chain exactly as the trace plotter aligns time (CGYROplot._compute_offsets_for_rho),
+                           so the total simulated time is restart_t_inherited + t_last (0 for a cold start)
+      max_time             [a/cs] MAX_TIME of input.cgyro: CGYRO runs MAX_TIME/DELTA_T steps FROM where the
+                           launch starts (additional time on a warm start or an in-place continuation)
+      t_start              [a/cs] time the last launch started from: .mitim_t0 when present; else 0 unless
+                           out.cgyro.info shows an in-place continuation (restart_flag=1), then NaN
+      reached_max_time     1: CGYRO wrote its EXIT line after the last launch (nonlinear: all steps done),
+                           0: truncated (killed, preempted, crashed, or stopped by the wall-budget watchdog)
+      budget_stop          1: stopped on purpose by MITIM's wall-budget watchdog (mitim_budget.tag present)
+      guard_stop           1: that stop came from the cost guard (run.cost_guard; the tag starts with GUARD)
+      cost_s_per_acs       [s per a/cs] wall clock: median TOTAL of the out.cgyro.timing rows (one per
+                           output) divided by the output spacing of t
+      wall_s               [s] wall clock of the trace: setup + every TOTAL row of out.cgyro.timing
+      n_mpi, n_omp         MPI ranks and OpenMP threads per rank of the last launch (out.cgyro.info)
+      n_nodes              distinct hosts of the ranks (out.cgyro.hosts)
+      gpu                  1: GPU build (platform tag of out.cgyro.version or 'GPU-aware' in out.cgyro.info)
+    '''
+    out = {k: np.nan for k in ('restart_warm', 'restart_source_iter', 'restart_t_inherited', 'max_time', 't_start',
+                               'reached_max_time', 'budget_stop', 'guard_stop', 'cost_s_per_acs', 'wall_s', 'n_mpi', 'n_omp', 'n_nodes', 'gpu')}
+    folder, suffix = getattr(obj, 'folder', None), getattr(obj, 'suffix_read', None) or ''
+    read = lambda name: _read_run_file(folder, suffix, name)
 
-    if S.ndim == 1:
-        # 1D case: single time series
-        n_corr, icor = _grab_ncorrelation(S[it0:it1+1], debug=debug)
-        S_std = S_std / np.sqrt(n_corr)
-        
-        if print_msg:
-            print(f"\t- {(label_print + ': a') if len(label_print)>0 else 'A'}utocorr time: {icor:.1f} -> {n_corr:.1f} samples -> {S_mean:.2e} +-{S_std:.2e}")
-        
-    else:
-        # Multi-dimensional case: flatten all dimensions except the last one
-        shape_orig = S.shape[:-1]  # Original shape without time dimension
-        S_reshaped = S.reshape(-1, S.shape[-1])  # Flatten to (n_series, n_time)
-        
-        n_series = S_reshaped.shape[0]
-        n_corr = np.zeros(n_series)
-        icor = np.zeros(n_series)
-        
-        # Calculate correlation for each flattened time series
-        for i in range(n_series):
-            n_corr[i], icor[i] = _grab_ncorrelation(S_reshaped[i, it0:it1+1], debug=debug)
-        
-        # Reshape correlation arrays back to original shape (without time dimension)
-        n_corr = n_corr.reshape(shape_orig)
-        icor = icor.reshape(shape_orig)
-        
-        # Apply correlation correction to standard deviation
-        S_std = S_std / np.sqrt(n_corr)
+    info = read('out.cgyro.info') or ''
+    lines = info.splitlines()
+    continued = 'Restart data found' in info
 
-        # Print results - handle different dimensionalities
-        if print_msg:
-            if S.ndim == 2:
-                # 2D case: print each series
-                for i in range(S.shape[0]):
-                    print(f"\t- {(label_print + f'_{i}: a') if len(label_print)>0 else 'A'}utocorr: {icor[i]:.1f} -> {n_corr[i]:.1f} samples -> {S_mean[i]:.2e} +-{S_std[i]:.2e}")
-            else:
-                # Higher dimensional case: print summary statistics
-                print(f"\t- {(label_print + ': a') if len(label_print)>0 else 'A'}utocorr time: {icor.mean():.1f}±{icor.std():.1f} -> {n_corr.mean():.1f}±{n_corr.std():.1f} samples -> shape {S_mean.shape}")
+    try:
+        chain = _harvest_restart_chain(folder, suffix)
+        if chain is not None:
+            out['restart_warm'], out['restart_source_iter'], out['restart_t_inherited'] = 1, float(chain[0]), chain[1]
+        elif 'Initializing with restart data' in info:
+            out['restart_warm'] = 1   # e.g. restart_from_folder: warm, but the parent trace is unknown
+        elif info:
+            out['restart_warm'], out['restart_t_inherited'] = 0, 0.0
+    except Exception:
+        pass
 
-    return S_mean, S_std
+    try:
+        m = re.findall(r'^\s*MAX_TIME\s*=\s*(\S+)', read('input.cgyro') or '', flags=re.M)
+        if m:
+            out['max_time'] = float(m[-1])
+        t0 = read(markers.T0)
+        if t0 is not None:
+            out['t_start'] = float(t0.strip() or 0.0)
+        elif info:
+            out['t_start'] = np.nan if continued else 0.0
+    except Exception:
+        pass
 
+    try:
+        i_exit = max([i for i, l in enumerate(lines) if l.startswith('EXIT')], default=-1)
+        i_launch = max([i for i, l in enumerate(lines) if 'n_MPI' in l], default=-1)
+        if info:
+            out['reached_max_time'] = int(i_exit > i_launch)
+        if info or read(markers.BUDGET_TAG) is not None:
+            out['budget_stop'] = int(read(markers.BUDGET_TAG) is not None)
+            out['guard_stop'] = int((read(markers.BUDGET_TAG) or '').startswith(markers.GUARD_TOKEN))
+        if i_launch >= 0 and i_launch + 1 < len(lines):
+            vals = dict(zip([s.strip() for s in lines[i_launch].split('|')], lines[i_launch + 1].split()))
+            out['n_mpi'], out['n_omp'] = float(vals.get('n_MPI', np.nan)), float(vals.get('n_OMP', np.nan))
+    except Exception:
+        pass
+
+    try:
+        hosts = {m for m in re.findall(r'host=(\S+)', read('out.cgyro.hosts') or '')}
+        out['n_nodes'] = float(len(hosts)) if hosts else np.nan
+        platform = re.findall(r'\]\[([^\]]*)\]', str(getattr(obj, 'cgyro_version', '') or ''))
+        if platform or info:
+            out['gpu'] = int(any('GPU' in p.upper() for p in platform) or 'GPU-aware' in info)
+    except Exception:
+        pass
+
+    try:
+        total, t = getattr(obj, 'timing_total', None), getattr(obj, 't', None)
+        if total is not None and len(total):
+            out['wall_s'] = float(np.sum(total) + sum((getattr(obj, 'timing_setup', None) or {}).values()))
+            if t is not None and len(t) > 1:
+                out['cost_s_per_acs'] = float(np.median(total) / np.median(np.diff(t)))
+    except Exception:
+        pass
+    return out
+
+# Scalars of pygacode's cgyrodata that CGYRO derives from the inputs (out.cgyro.info / grids), stored as out_derived_<name>
+_HARVEST_DERIVED = ('rho', 'length', 'n_global', 'beta_star', 'z_eff', 'b_gs2', 'a_meters', 'b_unit', 'dens_norm', 'temp_norm',
+                    'vth_norm', 'mass_norm', 'rho_star_norm', 'gamma_gb_norm', 'q_gb_norm', 'pi_gb_norm')
+
+def _read_run_file(folder, suffix, name):
+    '''Text of <folder>/<name><suffix> (job-array layout), else <folder>/<name>; None if neither exists (or no folder)'''
+    if not folder:
+        return None
+    folder, suffix = Path(folder), suffix or ''
+    for f in ([folder / f"{name}{suffix}"] if suffix else []) + [folder / name]:
+        if f.is_file():
+            return f.read_text(errors='ignore')
+    return None
+
+_ITERATION_FOLDER = re.compile(r'^(Evaluation\.|portals_sr_ev_)(\d+)$')
+
+def _harvest_restart_chain(folder, suffix):
+    '''
+    (source_iter, inherited_t) of this radius when its PORTALS iteration warm-started it (an entry in
+    <iteration>/transport_simulation_folder/<base>/restart_sources.json), None otherwise. The parent
+    map is read with CGYROplot.load_restart_sources_for_iterations and walked with the plotter's own
+    _compute_offsets_for_rho, fed the last time of each parent's out.cgyro.time (the plotter's
+    out.t[-1]); inherited_t is NaN if a parent of the chain is missing on disk (never undercounted).
+    Batched runs (<base>_plasma<p>) read the JSON of <base> and take the parents' plasma 0, as the
+    restart resolver does.
+    '''
+    from types import SimpleNamespace
+    from mitim_tools.gacode_tools.utils import CGYROplot
+
+    if not folder or not suffix:
+        return None
+    folder = Path(folder)
+    m = _ITERATION_FOLDER.match(folder.parent.parent.name)
+    if m is None or folder.parent.name != 'transport_simulation_folder':
+        return None
+    rho = float(suffix.lstrip('_'))
+    prefix, it = m.group(1), int(m.group(2))
+    base = re.sub(r'_plasma\d+$', '', folder.name)
+    parent_sub = f"{base}_plasma0" if base != folder.name else base
+    root = folder.parent.parent.parent
+    iterations = [(int(f.name[len(prefix):]), f / 'transport_simulation_folder') for f in root.glob(f"{prefix}*")
+                  if _ITERATION_FOLDER.match(f.name) and f.name.startswith(prefix)]
+    sources = CGYROplot.load_restart_sources_for_iterations(iterations, base_subfolder=base)
+    source = sources.get(it, {}).get('parents', {}).get(f"{rho:.4f}")
+    if source is None:
+        return None
+
+    missing = []
+
+    class _TraceEnds(dict):
+        '''Lazy {iteration: tool-like object carrying only t[-1]} for the plotter's walker'''
+        def __contains__(self, i):
+            if not dict.__contains__(self, i):
+                try:
+                    row = (root / f"{prefix}{i}" / 'transport_simulation_folder' / parent_sub / f"out.cgyro.time{suffix}").read_text().split('\n')
+                    t_last = float(next(l for l in reversed(row) if l.strip()).split()[0])
+                except (OSError, StopIteration, ValueError, IndexError):
+                    missing.append(i)
+                    return False
+                self[i] = SimpleNamespace(rhos=[rho], results={'base_cgyro': {'output': [SimpleNamespace(t=np.array([t_last]))]}})
+            return True
+
+    inherited = CGYROplot._compute_offsets_for_rho(rho, 0, sources, _TraceEnds(), [it])[it]
+    return source, (np.nan if missing else float(inherited))
+
+def harvest_averaging_provenance(obj):
+    '''One string per (run, code) for the harvest runs table: averaging method, uncertainty estimator and their parameters'''
+    av = getattr(obj, 'averaging', None)
+    if av is None:
+        return ''
+    window = {'fixed': 'mean over the fixed window [avg_tmin, avg_tmax]',
+              'howard_gkav': "window [avg_tmin, avg_tmax] from N.T. Howard's stationarity scan (avg_flag)",
+              'quends': 'window [avg_tmin, avg_tmax] from QUENDS transient trimming (avg_flag)'}.get(av.method, av.method)
+    std = {'acf': 'std = sample std / sqrt(<flux>_ncorr), <flux>_ncorr = N / (3 <flux>_icor), <flux>_icor = lag at which the ACF drops to 1/e',
+           'quends': 'std = QUENDS block-mean standard error over the window (<flux>_ess effective samples)'}.get(av.uncertainty, av.uncertainty)
+    prov = {k: v for k, v in dict(getattr(av, 'provenance', {}) or {}).items() if k not in ('method', 'uncertainty')}
+    return json.dumps({'method': av.method, 'window': window, 'uncertainty': av.uncertainty, 'std': std, **prov}, default=str)
 
 def _cross_phase(t, f1, f2):
     """
@@ -1081,33 +1453,6 @@ def calculate_lcorr(phim, kx, nx, debug=False):
 
     return l_corr[0]  # Return the correlation length in the radial direction
 
-
-def quends_analysis(t, S, debug = False):
-    
-    import quends as qnds
-    
-    time_dependent_data = {'time': t, 'signal': S}
-    df = pd.DataFrame(time_dependent_data, index = pd.RangeIndex(len(t)))
-    
-    dst = qnds.DataStream(df)
-
-    window_size = 10
-    
-    trimmed_df = dst.trim(column_name="signal", method="std") #, window_size=10)
-    mean = trimmed_df.mean(window_size=window_size)['signal']
-    std = trimmed_df.mean_uncertainty(window_size=window_size)['signal']
-    
-    stats = trimmed_df.compute_statistics(window_size=window_size)
-    
-    if debug:
-        plotter = qnds.Plotter()
-        plotter.steady_state_automatic_plot(dst, ["signal"])
-        plotter.plot_acf(trimmed_df)
-        print(stats)
-        plt.show()
-        embed()
-        
-    return mean, std, stats
 
 def fetch_CGYROoutput(folder_local, folders_remote, machine, minimal=True, delete_local=False):
     '''This is a helper function to bring back only the python object from a remote CGYRO run

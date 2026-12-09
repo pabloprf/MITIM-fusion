@@ -217,20 +217,10 @@ class gacode_state(MITIMstate.mitim_state):
             self.profiles["shape_sin6(-)"],
         ]
 
-    def derive_geometry(self, n_theta_geo=1001, shaping_psin=0.995, **kwargs):
+    def flux_surfaces(self):
 
         self._produce_shape_lists()
 
-        (
-            self.derived["volp_geo"],
-            self.derived["surf_geo"],
-            self.derived["gradr_geo"],
-            self.derived["bp2_geo"],
-            self.derived["bt2_geo"],
-            self.derived["bt_geo"],
-        ) = calculateGeometricFactors(self,n_theta=n_theta_geo)
-
-        # Calculate flux surfaces
         cn = np.array(self.shape_cos).T
         sn = copy.deepcopy(self.shape_sin)
         sn[0] = self.profiles["rmaj(m)"]*0.0
@@ -245,6 +235,39 @@ class gacode_state(MITIMstate.mitim_state):
             self.profiles["zmag(m)"],
             cn,
             sn)
+
+        return flux_surfaces
+
+    def vacuum_toroidal_flux(self):
+        """
+        Toroidal flux inside each flux surface [Wb/radian] for the vacuum field B_t = bcentr*rcentr/R (no poloidal
+        currents), from the surfaces that the shape profiles describe:
+            phi(r) = bcentr * rcentr * int_{A(r)} dA/R / (2*pi),     int_A dA/R = closed integral of ln(R) dZ
+        It carries the sign of torfluxa(Wb/radian).
+        """
+
+        flux_surfaces = self.flux_surfaces()
+        R, Z = np.c_[flux_surfaces.R, flux_surfaces.R[:, 0]], np.c_[flux_surfaces.Z, flux_surfaces.Z[:, 0]]
+
+        dA_over_R = np.abs(np.sum(0.5 * (np.log(R[:, 1:]) + np.log(R[:, :-1])) * np.diff(Z, axis=1), axis=1))
+
+        return np.sign(self.profiles["torfluxa(Wb/radian)"][0]) * np.abs(self.profiles["bcentr(T)"][0] * self.profiles["rcentr(m)"][0]) * dA_over_R / (2 * np.pi)
+
+    def derive_geometry(self, n_theta_geo=1001, shaping_psin=0.995, **kwargs):
+
+        self._produce_shape_lists()
+
+        (
+            self.derived["volp_geo"],
+            self.derived["surf_geo"],
+            self.derived["gradr_geo"],
+            self.derived["bp2_geo"],
+            self.derived["bt2_geo"],
+            self.derived["bt_geo"],
+        ) = calculateGeometricFactors(self,n_theta=n_theta_geo)
+
+        # Calculate flux surfaces
+        flux_surfaces = self.flux_surfaces()
         self.derived["R_surface"],self.derived["Z_surface"] = np.array([flux_surfaces.R]), np.array([flux_surfaces.Z])
         
         # R and Z have [toroidal, radius, point], to allow for non-axisymmetric cases
@@ -463,13 +486,28 @@ class gacode_state(MITIMstate.mitim_state):
         if color1 is None:
             color1 = color
 
-        for rho in surfaces_rho:
-            ir = np.argmin(np.abs(self.profiles["rho(-)"] - rho))
+        def surface_at(coordinate, value, i_toroidal):
+            '''
+            Surface INTERPOLATED (per theta index) onto the requested coordinate value.
+            Snapping to the nearest stored surface instead pairs DIFFERENT surfaces when two
+            states are overlaid on different radial grids (e.g. a 112-point TRANSP state and
+            a 109-point PORTALS state): each snaps within half of its own grid spacing, the
+            errors do not cancel, and the rings separate by up to ~5 mm on a 0.57 m plasma
+            with no physical difference behind it.
+            '''
+            R = self.derived["R_surface"][i_toroidal]
+            Z = self.derived["Z_surface"][i_toroidal]
+            return (
+                np.array([np.interp(value, coordinate, R[:, j]) for j in range(R.shape[1])]),
+                np.array([np.interp(value, coordinate, Z[:, j]) for j in range(Z.shape[1])]),
+            )
 
+        for rho in surfaces_rho:
             for i_toroidal in range(self.derived["R_surface"].shape[0]):
+                R, Z = surface_at(self.profiles["rho(-)"], rho, i_toroidal)
                 ax.plot(
-                    self.derived["R_surface"][i_toroidal,ir, :],
-                    self.derived["Z_surface"][i_toroidal,ir, :],
+                    R,
+                    Z,
                     "-",
                     lw=lw if rho<1.0 else lw1,
                     c=color if rho<1.0 else color1,
@@ -477,19 +515,21 @@ class gacode_state(MITIMstate.mitim_state):
                 if reflect:
                     # Reflect the surface across the midplane
                     ax.plot(
-                        self.derived["R_surface"][i_toroidal,ir, :] * -1,
-                        self.derived["Z_surface"][i_toroidal,ir, :],
+                        R * -1,
+                        Z,
                         "-",
                         lw=lw if rho<1.0 else lw1,
                         c=color if rho<1.0 else color1,
                     )
-        
+
         if include995:
-            ir = np.argmin(np.abs(self.derived["psi_pol_n"] - 0.995))
+            # Interpolated in psi_N, not rho: this curve is DEFINED as a fixed normalized
+            # poloidal flux surface, and each state maps 0.995 to its own rho
             for i_toroidal in range(self.derived["R_surface"].shape[0]):
+                R, Z = surface_at(self.derived["psi_pol_n"], 0.995, i_toroidal)
                 ax.plot(
-                    self.derived["R_surface"][i_toroidal,ir, :],
-                    self.derived["Z_surface"][i_toroidal,ir, :],
+                    R,
+                    Z,
                     "--",
                     lw=lw,
                     c=color,
@@ -498,8 +538,8 @@ class gacode_state(MITIMstate.mitim_state):
                 if reflect:
                     # Reflect the surface across the midplane
                     ax.plot(
-                        self.derived["R_surface"][i_toroidal,ir, :] * -1,
-                        self.derived["Z_surface"][i_toroidal,ir, :],
+                        R * -1,
+                        Z,
                         "--",
                         lw=lw,
                         c=color,

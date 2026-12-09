@@ -325,7 +325,8 @@ def calculate_Ricci_portals_step(mitim_bo, d0=2.0, la=1.0):
     cal_var = torch.zeros_like(cal)
     for tag in ("_tr_turb_", "_tr_neoc_", "_tar_", "Qie_tr_turb_"):
         mask = torch.tensor(
-            [tag in n for n in ofs_names], dtype=Y.dtype, device=Y.device
+            # "_tr_turb_" is also a substring of "Qie_tr_turb_", which has its own tag
+            [tag in n and not (tag == "_tr_turb_" and n.startswith("Qie_")) for n in ofs_names], dtype=Y.dtype, device=Y.device
         )
         Ystd_k = Ystd * mask                                     # zero out all other columns
         of_k, cal_k, _ = mitim_bo.scalarized_objective(Y + Ystd_k)
@@ -356,6 +357,9 @@ def stopping_criteria_portals(mitim_bo, parameters = {}):
     print(f"\t\t* Best Ricci metric: {chiR.min():.3f} (threshold: {ricci_value:.3f})")
 
     converged_by_ricci = chiR.min() < ricci_value
+
+    # The Ricci metric is THE convergence test; residual target and stagnating inputs only stop the run
+    mitim_bo.convergence_verdict = bool(converged_by_ricci)
 
     if converged_by_default:
         print("\t- Default stopping criteria converged, providing as iteration values the scalarized objective")

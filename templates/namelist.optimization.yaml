@@ -58,6 +58,13 @@ acquisition_options:
       maxiter: 1000                             # Max L-BFGS-B iterations per restart
       sequential_q: true                        # Optimize q-batch candidates sequentially (greedy)
       keep_best: 1                              # Return the top-K candidates from all restarts
+      init_batch_limit: null                    # Score raw_samples in chunks of this size (lower peak memory); null = all at once
+      batch_limit: null                         # Optimize restarts in chunks of this size (lower peak memory); null = all at once
+      joint_init: null                          # Joint (sequential_q: false, keep_best > 1) starting batches: null = random (BoTorch);
+                                                #   "good" = built from the best single points, spread apart (raw_samples then unused)
+      joint_init_singles: null                  # "good": Sobol single points scored (null = raw_samples), plus points around the best training runs
+      joint_init_pool: null                     # "good": best single points kept to build the batches (null = 16 x keep_best)
+      joint_init_min_dist: null                 # "good": min distance between points of a starting batch, in units of each range (null = 0.05)
     # ROOT: scipy.optimize.root (Levenberg-Marquardt). Treats the acquisition step as a
     # multivariate ROOT-FIND on the GP surrogate: drive the residual (target - transport)
     # to zero per channel and per radius. Requires len(DVs) == len(residuals) (auto-handled;
@@ -167,6 +174,9 @@ strategy_options:
   HitBoundsIncrease: [1.0, 1.0]     # Multiplicative expansion of bounds when the best point sits at a boundary
   boundsRefine: null                 # Manual per-DV bound override [min, max] applied after initialization
   RandomRangeBounds: 0.5            # Fraction of the range used for random perturbation of initial LHS points
+                                    #   (also the box size of the random points that fill the batch up to points_per_step)
+  RandomFillAroundEach: false       # Fill points: false = all in one box around the best candidate;
+                                    #   true = split evenly between boxes around every acquisition pick (use with keep_best > 1)
   ToleranceNiche: 0.001             # Minimum distance between candidates to count as distinct (niche radius)
   applyCorrections: true            # Apply post-processing corrections to the surrogate predictions
   SwitchIterationsReduction: [null, null]  # [iter_start, iter_end]: reduce acquisition aggressiveness between these iterations

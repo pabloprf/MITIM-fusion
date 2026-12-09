@@ -73,13 +73,18 @@ solution:
   # If False, remove full model folder after evaluation, to avoid carrying large folders (e.g. in MAESTRO runs)
   keep_full_model_folder: true
 
+  # If true, every time new evaluations are in (initial training, then each iteration, before the surrogates are fitted)
+  # the run refreshes Outputs/figures_saved/ with the PNGs of `mitim_plot_portals <folder> --full --save`, to follow
+  # a long run (e.g. PORTALS-CGYRO) without loading it. Costs one full plotting pass per iteration; a failure only warns
+  plot_after_each_evaluation: false
+
   # If True, fit surrogate model to GZ/nZ instead of GZ, valid on the trace limit
   impurity_trick: true
 
   # If provided, using fZ0_as_weight/fZ_0 as scaling factor for GZ, where fZ_0 is the original impurity concentration on axis
   fZ0_as_weight: 1.0 # if null, it will not be used
 
-  # [Qe,Qi,Ge,Mt,GZ] multipliers to calculate scalarized function
+  # [Qe,Qi,Ge,GZ,Mt] multipliers to calculate scalarized function (Ge is the convective flux Ce)
   scalar_multipliers: [1.0, 1.0, 1.0, 1.0, 1.0]
 
   # Physics-informed parameters to fit surrogates (numbers are the last iteration to consider that line; keys are the physics-informed parameters
@@ -310,6 +315,19 @@ transport:
       #     vel: 1         # Velocity method: 1 = NEO weak rotation limit
       #     nth: "17,39"   # Min,max poloidal theta resolution
       #     matched_ion: 1 # Ion species index to match (1-indexed)
+      #     # MITIM-side knobs (not passed to VGEN): what VGEN sees beyond the last predicted radius, where
+      #     # the prescribed edge (e.g. linear-in-psi_n from the BC beat) makes a/Lx jump. Since Er ~ dp_i/dr
+      #     # and VEXB_SHEAR ~ d(Er)/dr, that jump is a shear at the boundary control point whose size scales
+      #     # with 1/(grid spacing).
+      #     edge_treatment: prescribed    # 'prescribed' (default): state as is, the jump enters the shear at
+      #                                   #   the last predicted radius (resolved over one grid cell).
+      #                                   # 'continue_core': copy whose edge beyond the last predicted radius
+      #                                   #   is a C1 continuation of the core (a/Lx frozen there); the shear
+      #                                   #   at the boundary is the smooth core-like value, edge steepening
+      #                                   #   does not enter. Warns if the boundary shear still spikes.
+      #     smooth_profiles: null         # Pre-VGEN smoothing spline on Te/Ti/ne/ni (removes gradient kinks
+      #                                   #   at ALL control points). null -> true for 'prescribed', false for
+      #                                   #   'continue_core' (the spline rings on the edge corner).
       vgen_exb_shear: null
 
     # *********************************************************************************************************
@@ -325,8 +343,24 @@ transport:
       profiles_postprocessing_fun: null
 
       run:
-        code_settings: "Nonlinear"
+        code_settings: "Nonlinear_reduced1"
         extraOptions: {}
+
+        # Per-key overrides of the model's preprocess_options (templates/input.cgyro.models.yaml:
+        # ky_min, L_x, N_radial, min_box_size, fft_friendly, fft_tol), from which MITIM sets KY, BOX_SIZE
+        # and N_RADIAL per radius. Keys not given here keep the model's values.
+        #   fft_friendly : move BOX_SIZE / N_RADIAL to the nearest grid with a fast radial FFT length
+        #                  (3*N_RADIAL/2 without prime factors above 7), changing box length and kx_max by
+        #                  at most fft_tol each. true in this template. When the key is ABSENT (e.g. a
+        #                  namelist written before it existed) the selector is OFF, the code default, which
+        #                  is the plain recipe; false gives the same grid as an absent key.
+        #   fft_tol      : largest relative change allowed in box length and in kx_max (0.06 when absent).
+        # These two keys only tune the BOX_SIZE / N_RADIAL preprocessing and never switch it on by themselves:
+        # a model without preprocess_options (e.g. "Linear") keeps its KY / BOX_SIZE / N_RADIAL.
+        # A changed grid needs a cold start: restart files carry the grid.
+        preprocess_options:
+          fft_friendly: true
+          fft_tol: 0.06
 
         # Run type: normal (send+submit+wait), submit (send+submit), send (send), prep ()
         run_type: "prep"
@@ -369,6 +403,10 @@ transport:
         #              (target_GB - current_neoc_GB). Different rhos can pick
         #              different source iterations. Tie-broken in favor of the
         #              higher iteration index (more representative profile).
+        #              The L2 distance is taken in RAW GB units, NOT per-channel
+        #              relative: QiGB is typically one to two orders of magnitude
+        #              larger than GeGB, so the heat channels decide the pick and
+        #              the particle/momentum channels barely contribute.
         #              If a rho has no prior iteration with both fluxes_turb.json
         #              and bin.cgyro.restart_<rho:.4f>, that rho is cold-started
         #              with a warning (NON-fatal — different from "first"/"all").
@@ -378,6 +416,10 @@ transport:
         # or, during the simple-relax initializer:
         #   Initialization/initialization_simple_relax/portals_sr_ev_{src}/
         #     transport_simulation_folder/base_cgyro
+        # In batched mode (powerstate.batch_size > 1, the parallel simple-relax
+        # initializer) the source is base_cgyro_plasma0 instead: the per-plasma
+        # folder is a SIBLING of base_cgyro, not nested under it, and every
+        # plasma of the batch warm-starts from that plasma-0 reference.
         # IMPORTANT:
         #   - You MUST configure RESTART_STEP (and any related CGYRO restart
         #     settings) in extraOptions so the source iteration writes
@@ -397,6 +439,16 @@ transport:
         #     require for the binary restart files.
         #   - If restart_from_folder is also set, it takes precedence and
         #     this option is ignored (with a warning).
+        #   - For "first"/"all" a missing source folder, or a missing
+        #     bin.cgyro.restart_<rho:.4f> for ANY predicted radius, raises
+        #     FileNotFoundError and stops the run: a partial restart would mix
+        #     cold and warm radii in one ensemble, which cannot be diagnosed
+        #     downstream. Clear restart_from_cases to run without restart.
+        #   - "all" takes iteration N-1 as the source and requires it to have
+        #     FINISHED. PORTALS can submit several evaluations per BO step
+        #     (AllowedExcursions / batch acquisition); if N-1 belongs to the
+        #     same batch and is still running, iteration N hard-fails as above.
+        #     Use "best", which falls back per-rho instead, when that can happen.
         # DEPRECATED: the older `restart_from_first: true` still works as an
         # alias for restart_from_cases: "first" but prints a notice.
         restart_from_cases: null
@@ -452,7 +504,10 @@ transport:
         # job recorded in <base_cgyro>/cgyro_submission.json instead of resubmitting.
         check_existing_runs: False
 
-        # Polling cadence for .check() when run_type=="submit" (minutes)
+        # Polling cadence for .check() when run_type=="submit" (minutes). A driver that runs inside a SLURM job and
+        # has less than every_n_minutes + 5 min of wall left while the job is live writes
+        # <run>/Outputs/MITIM_DRIVER_WALL_UNFINISHED.json, for the launcher to resubmit it (check_existing_runs: True);
+        # the next driver removes it when an evaluation of the run is read.
         every_n_minutes: 10
 
         # SSH connect retry behaviour for the mitim_job that owns the cluster
@@ -463,6 +518,17 @@ transport:
         # flaps. Defaults below match the historical 5 s / 3-attempt cap.
         ssh_retry_wait_seconds: 5
         ssh_retry_attempts: 3
+        # When an evaluation is re-run (driver killed, allocation expired), radii left in the
+        # scratch folder with the same input.cgyro are continued from their last restart
+        # instead of starting over; radii that already finished there are just collected.
+        # Needs the scratch folder to survive between launches.
+        rescue_interrupted: True
+        # With rescue_interrupted, an array element that ends TIMEOUT/PREEMPTED/NODE_FAIL after
+        # writing a restart is also continued in place within the same submission: as soon as its
+        # radius goes stale (or the array is gone), the poll trims its input.cgyro so the run ends
+        # at its original t_end and resubmits it alone (out.cgyro.tag kept: t continues). At most
+        # this many per rho and evaluation, counted apart from max_resubmits_per_rho.
+        max_continuations_per_rho: 2
 
         # Auto stall-detect-and-resubmit. The custom checker classifies each
         # rho on every poll; when a rho has been STALLED (no out.cgyro.timing
@@ -488,20 +554,152 @@ transport:
 
         # Slurm allocation (optional; each field falls back to per-code defaults +
         # machine config if omitted).
-        #   resources_per_call : GPUs per radial call on the CGYRO GPU path. Drives
-        #                        both the cgyro MPI layout (1 rank + 1 NUMA per GPU,
-        #                        mpinuma=1, nomp = cores_per_mpi hint) and the sbatch
-        #                        --gpus-per-node / --ntasks-per-node counts
-        #   minutes            : slurm --time in minutes. 300 = 5h, the usual cap for
-        #                        CGYRO nonlinear runs.
+        #   resources_per_call : GPU machines: GPUs per radial call. Drives both the
+        #                        cgyro MPI layout (1 rank + 1 NUMA per GPU, mpinuma=1,
+        #                        nomp = cores_per_mpi hint) and the sbatch
+        #                        --gpus-per-node / --ntasks-per-node counts.
+        #                        CPU-only machines (gpus_per_node 0): CPU cores per
+        #                        radial call, split into resources_per_call/omp_threads_cpu
+        #                        MPI ranks (cgyro -n, sbatch ntasks) x omp_threads_cpu
+        #                        threads (cgyro -nomp, sbatch --cpus-per-task). Above one
+        #                        node it must be a whole number of nodes (e.g. 128 = 2
+        #                        engaging nodes of 64 cores, 2048 = 16 Perlmutter CPU nodes).
+        #   omp_threads_cpu    : (CPU-only machines) OMP threads per MPI rank; must divide
+        #                        resources_per_call (and cores_per_node for multi-node calls).
+        #                        Default 1 (pure MPI). Ignored on GPU machines.
+        #   minutes            : slurm --time in minutes of every submitted element. REQUIRED
+        #                        when run_type is "submit" (MITIM refuses to submit without it;
+        #                        it used to fall back to 5 minutes and time every radius out);
+        #                        10 minutes otherwise. Size it for one radius at MAX_TIME
+        #                        (e.g. 480 for a 750 a/cs reduced run); in bash mode the
+        #                        enclosing job's wall clock applies and this is ignored.
         #   mem                : per-node memory string passed to sbatch --mem
         #                        (e.g. "500GB" ≈ whole node on engaging GPU nodes).
-        #   submission_type    : "slurm_array" (default on GPU machines: one array
-        #                        element per rho, whole node per element on
-        #                        OverSubscribe=NO partitions) or "slurm_standard"
+        #   submission_type    : "slurm_array" (default for CGYRO on any SLURM machine,
+        #                        GPU or CPU: one array element per rho, whole node per
+        #                        element on OverSubscribe=NO partitions) or "slurm_standard"
         #                        (single allocation, parallel '&' body).
+        #   max_concurrent_calls : (slurm_array only) at most N radii running at once
+        #                        (sbatch --array=...%N); the rest queue behind them.
         #   exclusive          : force sbatch --exclusive. Omit/null to defer to
         #                        the machine config's slurm.exclusive.
+        #   qos_cap, fallback_qos : (optional, both or neither) per-user job cap of the machine
+        #                        config's slurm.qos (e.g. 5 on Perlmutter premium), which sbatch only
+        #                        reveals by refusing. Before every sbatch of the evaluation (array,
+        #                        rescues, extra cases) MITIM counts the user's jobs in that qos
+        #                        (squeue -r: array elements one by one) and, if count + new jobs >
+        #                        qos_cap, submits with --qos=<fallback_qos>. Unset: no check.
+
+        # Radii finish at different times (bash mode: the driver waits for the slowest one while
+        # the other nodes of the allocation idle; slurm_array: a finished element gives its node
+        # back to the partition). What to do with that gap:
+        #   strategy: null           -> wait for the slowest radius
+        #             "wall_budget"  -> a watchdog around every radial call stops CGYRO once BOTH
+        #                               minutes_per_call has elapsed AND the run reached min_time
+        #                               a/cs (never before min_time, so a budget-cut run is always
+        #                               usable), right after a restart write so the blob the next
+        #                               iteration warm-starts from is whole. The run gets no EXIT
+        #                               line but a mitim_budget.tag, and counts as complete. The
+        #                               flux window is whatever averaging.method makes of the
+        #                               shorter trace. Works in every submission mode; in slurm
+        #                               modes keep allocation.minutes above minutes_per_call.
+        #             "extra_points" -> a radius that finishes while the slowest one still has
+        #                               enough time left (its remaining a/cs at its own s per a/cs
+        #                               against min_time at the finished radius's) runs ONE extra
+        #                               case: same radius, the gradient of the channel with
+        #                               the largest residual scaled by (1 -/+ perturbation)
+        #                               toward reducing it, warm-started from the finished run.
+        #                               It is stopped (after a restart write) when the last main
+        #                               radius ends; if it reached min_time its GB fluxes are
+        #                               appended to Outputs/extra_points.csv, which the
+        #                               per-radius surrogates read as extra training points
+        #                               (surrogate_options.extrapointsFile); otherwise discarded.
+        #                               Results live under transport_simulation_folder/extra_cgyro/.
+        #                               Bash mode: the extra runs on the idle node of the
+        #                               allocation. slurm_array with run_type "submit": the driver's
+        #                               poll submits it as its own job with the sbatch settings of
+        #                               one element (same partition and allocation.minutes), once
+        #                               every main radius has started and within
+        #                               max_concurrent_calls; it is tracked in cgyro_submission.json,
+        #                               so a re-attaching driver (check_existing_runs) keeps it,
+        #                               and cancelled 30 min after the stop request if still running.
+        #                               A main radius that hits its wall clock after a restart write
+        #                               (with rescue_interrupted and check_existing_runs) is continued
+        #                               in place by the next driver, which keeps its extras running
+        #                               and stops them only when that radius really ends.
+        #                               Not available with run_type "normal" on a slurm array (the
+        #                               driver does not poll) nor in a standard slurm job.
+        #                               Array mode yields to the mains (extra_points sub-keys):
+        #                                 nice: extras get sbatch --nice=<nice> (null: none);
+        #                                 yield_to_pending_mains: no extra is submitted while
+        #                                   squeue shows a main or rescue CGYRO job of ANY of the
+        #                                   user's runs waiting for nodes;
+        #                                 rescues_first: nor while a rescue of this evaluation
+        #                                   is pending. No squeue answer: no extra.
+        #   min_time is the shared physics floor: the shortest saturated run you accept.
+        load_balance:
+          strategy: null
+          minutes_per_call: 240
+          min_time: 300
+          extra_points:
+            perturbation: 0.15
+            nice: 100
+            yield_to_pending_mains: true
+            rescues_first: true
+
+        # Stop a radius that is burning wall time far from its target, as a user watching the run
+        # would: its flux already says which way the next step goes, and its magnitude would not be
+        # trusted anyway. The watchdog around every radial call checks the run every 2 minutes and
+        # stops CGYRO at once when ALL of these hold:
+        #   - cost >= seconds_per_acs  [wall seconds per a/cs: TOTAL of out.cgyro.timing over the
+        #     output spacing of out.cgyro.time]. The last quarter of the window must be that slow
+        #     too, so a radius whose cost is coming back down is left alone.
+        #     The cost is measured over the last `window` a/cs. seconds_per_acs is one number or one
+        #     per machine class, {gpu: 100, cpu: 1000}; the class is the one of the machine CGYRO runs
+        #     on (config_user.json, gpus_per_node 0 -> cpu).
+        #   - Qe or Qi (turbulent, GB units, all fields), averaged over [max(floor_time, t/2), t] so
+        #     that one turbulent burst cannot set it, >= flux_ratio x its turbulent target (total
+        #     target minus neoclassical, as in restart_from_cases "best"). Only ABOVE the target: a
+        #     flux far below it at early times may just not have saturated. Particle flux is not
+        #     used (its target is near zero).
+        #   - that flux is no longer rising: its mean over the 2nd half of [max(floor_time, t/2), t]
+        #     is <= (1 + rising_tolerance) x its mean over the 1st half (null: no saturation test).
+        #   - t >= min_time [a/cs]; waived when the wall time still needed to reach the end of the
+        #     run at the current cost is >= waive_min_time_hours.
+        #   - t >= floor_time [a/cs], which is never waived (keeps the linear overshoot out).
+        # The radius then counts as complete, like a load_balance stop (mitim_budget.tag, here
+        # starting with GUARD; harvest guard_stop = 1), and its fluxes are whatever read.averaging
+        # makes of the shorter trace: expect a fallback window and a poor uncertainty. The stop
+        # does not wait for a restart write, so bin.cgyro.restart is up to RESTART_STEP a/cs older
+        # than the end of the trace. Independent of load_balance.min_time. Works in every
+        # submission mode; needs python3 on the compute node (without it nothing is stopped) and
+        # is not available in the batched multi-plasma dispatch.
+        # accept_abort: a radius over-driven this far often dies before min_time with CGYRO's
+        #   "Cash-Carp step exceeded max iteration count" (dt collapses). With accept_abort, a radius
+        #   that ends on that abort with Qe or Qi, averaged over [max(abort_floor_time, t/2), t],
+        #   >= abort_flux_ratio x target (null = flux_ratio) is accepted as a guard stop (tag
+        #   "GUARD ... reason=cash_karp_abort"): no rescue, no new launch. abort_floor_time null = no
+        #   floor; an early abort then averages over the first nonlinear overshoot, so its ratio is
+        #   biased high (harmless far above target, not near abort_flux_ratio). An abort that is not
+        #   accepted stays an error and leaves mitim_abort.tag: rescue_interrupted then stops the run
+        #   instead of continuing that radius with the same numerics.
+        # std_floor: for every guard-stopped radius (abort or not), each turbulent flux std is raised
+        #   to at least std_floor x |flux| (1 sigma, fraction of the flux itself), so the surrogates
+        #   treat the point as direction-only. Simple relax uses the mean and is unaffected.
+        #   0 or null keeps the standard error of the mean over the short trace.
+        cost_guard:
+          enabled: false
+          seconds_per_acs: {gpu: 100, cpu: 1000}
+          flux_ratio: 5
+          min_time: 250
+          waive_min_time_hours: 12
+          floor_time: 150
+          window: 20
+          rising_tolerance: 0.1
+          accept_abort: true
+          abort_flux_ratio: null
+          abort_floor_time: null
+          std_floor: 0.5
 
       read:
         # tmin: left edge of the signal-analysis window.
@@ -512,6 +710,39 @@ transport:
         #                                  (e.g. tmin: -200 -> last 200 a/cs of the run).
         tmin: -0.3
         tmin_is_rel: true
+        # averaging: how the saturated window and the flux uncertainties are obtained
+        #   (src/mitim_tools/simulation_tools/utils/GKaveraging.py). The window is chosen
+        #   from Qi, Qe, Ge (GB) and then applied to every signal of the run. In all
+        #   methods the reported std is the 1-sigma standard error of the mean.
+        #   method: "fixed"       -> the tmin/tmin_is_rel window above; ACF-based standard error
+        #                            (1/e decorrelation lag, one independent sample per 3 lags).
+        #           "quends"      -> Sandia QUENDS (pip install mitim[quends]): trims the transient
+        #                            per channel (window starts when ALL of Qi/Qe/Ge are stationary)
+        #                            and uses block-mean statistics with an autotuned block size.
+        #                            Falls back to the fixed window (flag "fallback") if no steady
+        #                            state is found or the package is missing.
+        #           "howard_gkav" -> N.T. Howard's stationarity scan (trend + hump tests on block
+        #                            medians, thresholds tuned for a/cs time units): earliest start
+        #                            from which the three traces are stationary. If none is found
+        #                            it proceeds with the second half of the run and flags
+        #                            "fallback"/"failure"; nothing else is inflated.
+        #   uncertainty: "acf"    -> ACF standard error (default for fixed / howard_gkav)
+        #                "quends" -> QUENDS block-mean standard error over the selected window
+        #                            (default for method "quends"; usable with any method)
+        #   The per-rho window, flag and provenance are written to fluxes_turb.json.
+        #   Caveat (local CGYRO tests, Sep 2026): QUENDS's trim strategies rarely accept bursty
+        #   local fluxes as steady state, so method "quends" often ends in "fallback"; its
+        #   block-mean uncertainty, however, works with any window.
+        averaging:
+          method: "fixed"
+          uncertainty: null            # null -> method default (see above)
+          # quends options (trim strategy of method "quends"; statistics block size for uncertainty "quends")
+          quends:
+            trim_method: "std"         # std | threshold | rolling_variance | self_consistent | iqr | mean_variation
+            window_size: 10            # samples (trim window / minimum remaining length)
+            threshold: null            # threshold / rolling_variance / iqr strategies only
+            start_time: "onset"        # ignore data before this time (a/cs); "onset" = turbulence onset of each trace
+            stats_window_size: null    # block size for the statistics; null = autotune (Ljung-Box)
 
       # For CGYRO runs, MW/m^2 of Qi below which the case is considered stable.
       # Set to null to disable the stable-flux check entirely (no std inflation).
@@ -527,7 +758,28 @@ transport:
       #     none: all runs will only keep minimal files
       #     all: retrieve all files from all runs
       #     pickle: retrieve only the gk_object as pickle file (removing all other files to save space)
+      # bin.cgyro.restart_<rho:.4f> (up to ~0.7 GB per radius) comes back under every keep_files when
+      # restart_from_cases is set; without it, only keep_files "all" brings it back (so a run meant to serve
+      # later as a restart_from_folder source needs "all").
       keep_files: "pickle" 
+
+      # Wipe the CGYRO restart files once the run has converged, keeping only those of the
+      # result evaluation (the one PORTALS reports and writes to Outputs/input.gacode_final_*,
+      # which may not be the last one run). Default false.
+      #   Deleted: bin.cgyro.restart* (including any .old) found anywhere under
+      #     Execution/Evaluation.*/transport_simulation_folder/ and
+      #     Initialization/initialization_simple_relax/portals_sr_ev_*/transport_simulation_folder/
+      #     (base_cgyro, extra_cgyro, multi-fidelity and per-plasma subfolders).
+      #   Kept: the result evaluation's restarts (and the simple-relax files its symlinks point to),
+      #     and everything else: outputs, traces, inputs, fluxes_*.json, restart_sources.json.
+      #     Harvest is unaffected (records never hold restarts).
+      #   When: only when the run stops because a convergence criterion was met ("Optimization
+      #     considered converged": Ricci, residual or DV variation). Never when it stops on
+      #     maximum_iterations without converging or crashes, so such a run can still be extended
+      #     with warm starts.
+      #   IRREVERSIBLE: the pruned evaluations can no longer seed restart_from_cases/restart_from_folder.
+      # For a finished run, `mitim_prune_portals <folder>` applies the same pruning (dry-run by default).
+      prune_restarts_at_convergence: false
 
     # *********************************************************************************************************
     # GX
@@ -543,11 +795,31 @@ transport:
 
       run:
 
-        code_settings: "Nonlinear"
+        code_settings: "Nonlinear Tokamak"
         extraOptions: {}
 
         # Run type: normal (send+submit+wait), submit (send+submit), send (send), prep ()
         run_type: "prep"
+
+        # Warm start across PORTALS iterations: same knobs and semantics as in the CGYRO block
+        # (restart_from_folder, restart_from_cases: null | "first" | "all" | "best"). GX specifics:
+        #   - The restart file is gxplasma.restart.nc, written every nsave steps (save_for_restart
+        #     and restart_if_exists are on in input.gx.controls), kept per radius as
+        #     gxplasma.restart.nc_<rho:.4f>. With restart_from_cases set it comes back under every
+        #     keep_files (150 MB per radius on the reduced3 analogue grid); without it, only
+        #     keep_files "all" brings it back.
+        #   - t_max (extraOptions or preset) is the ADDITIONAL time on a warm start, as CGYRO's
+        #     MAX_TIME. GX continues the clock of the saved state and stops at an absolute t_max,
+        #     so MITIM writes t_max = t_saved + t_max for every warm-started radius.
+        #   - The warm-started gxplasma.out.nc starts at t_saved, not at 0 as CGYRO's: a negative
+        #     tmin (see read) picks the same window as for CGYRO, an absolute tmin >= 0 does not.
+        #   - A preempted array element that SLURM requeues resumes from its own checkpoint and
+        #     runs only the remaining time (templates/gk_control/gx_requeue_resume.sh), whatever this knob says.
+        restart_from_cases: null
+
+        # If True (and run_type=="submit"), a restarted PORTALS driver re-attaches to the slurm job
+        # recorded in <base_gx>/gx_submission.json instead of resubmitting.
+        check_existing_runs: False
 
       read:
         # tmin: left edge of the signal-analysis window.
@@ -558,6 +830,14 @@ transport:
         #                                  (e.g. tmin: -200 -> last 200 a/cs of the run).
         tmin: -0.3
         tmin_is_rel: true
+        # averaging: same options as for CGYRO ("fixed" | "quends" | "howard_gkav", see above).
+        #   GX time is in a/cs as for CGYRO (T_ref=Te, m_ref=m_D), but its output cadence differs
+        #   (nwrite timesteps): check the howard_gkav window on the trace plots.
+        # The electron TurbulentHeating GX writes (fluxes = true) is passed as QieGB_turb, as CGYRO's
+        # turbulent exchange moment (same definition, sign and GB unit Q_GB/a); PORTALS uses it only
+        # with solution.turbulent_exchange_as_surrogate.
+        averaging:
+          method: "fixed"
 
       # Files to keep from simulation
       #     none: all runs will only keep minimal files
@@ -625,6 +905,24 @@ target:
     percent_error: 1
 
 # -----------------------------------------------------------------
+# Harvest: archive every individual transport-code evaluation
+# -----------------------------------------------------------------
+
+harvest:
+  # If true, every TGLF/NEO/CGYRO/GX/QuaLiKiz evaluation of this run (base point AND each member of the
+  # TGLF std scan trick, one record per radius: full input file + scalar fluxes + code version) is staged
+  # under Outputs/harvest/ and appended to the central per-user netCDF file when the run ends
+  # (`mitim_harvester <folder>` pushes a run that died; `mitim_plot_harvest` inspects the file).
+  # On by default: a run harvests whenever a file is set (below or in config_user.json), and does nothing otherwise
+  enabled: true
+  # Central netCDF-4 file, one group per code. null -> config_user.json preferences.harvest_file;
+  # if neither is set, the run is NOT harvested (one line at launch)
+  file: null
+  # Also record the perturbed members of the TGLF std scan trick (~16 extra runs per radius and
+  # evaluation, i.e. most of the volume); false keeps only the base point of each evaluation
+  scan_trick_members: true
+
+# -----------------------------------------------------------------
 # Optimization options namelist
 # -----------------------------------------------------------------
 
@@ -663,7 +961,8 @@ optimization_options:
     # Criterion 1: Maximum iterations
     maximum_iterations: 50
 
-    # Stopping function for the rest of criteria
+    # Stopping function for the rest of criteria. Any criterion stops the run, but only the Ricci metric
+    # (criterion 4) marks it CONVERGED (portals_converged.txt, maestro.max_unconverged_portals_beats, prune)
     stopping_criteria: "import::mitim_modules.portals.PORTALStools.stopping_criteria_portals"
     
     stopping_criteria_parameters:

@@ -5,6 +5,9 @@ import datetime
 import copy
 from collections import OrderedDict
 import numpy as np
+import pandas as pd
+import matplotlib
+import matplotlib.pyplot as plt
 import dill as pickle_dill
 from collections import OrderedDict
 from mitim_tools.misc_tools import IOtools
@@ -84,6 +87,10 @@ class portals(STRATEGYtools.opt_evaluator):
             print(f"\t- Using provided PORTALS namelist in {IOtools.clipstr(self.portals_namelist)}")
         self.portals_parameters = IOtools.read_mitim_yaml(self.portals_namelist)
 
+        # Older user namelists predate the harvest block; MAESTRO also injects extra keys into it
+        self.portals_parameters.setdefault("harvest", {"enabled": True, "file": None})
+        self.portals_parameters["solution"].setdefault("plot_after_each_evaluation", False)
+
         # Read optimization namelist (always the default, the values to be modified are in the portals one)
         if self.portals_parameters["optimization_namelist_location"] is not None:
             self.optimization_namelist = self.portals_parameters["optimization_namelist_location"]
@@ -108,8 +115,10 @@ class portals(STRATEGYtools.opt_evaluator):
     ):
 
         # Grab exploration ranges
-        ymax = float(self.portals_parameters["solution"]["exploration_ranges"]["ymax"])
-        ymin = float(self.portals_parameters["solution"]["exploration_ranges"]["ymin"])
+        # float (common to all radii/channels) or dict {channel: [per-radius]} -- e.g. absolute ranges
+        # frozen from a previous MAESTRO beat; the dict form is expanded/consumed below as-is
+        ymax = self.portals_parameters["solution"]["exploration_ranges"]["ymax"]
+        ymin = self.portals_parameters["solution"]["exploration_ranges"]["ymin"]
         limits_are_relative = self.portals_parameters["solution"]["exploration_ranges"]["limits_are_relative"]
         fixed_gradients = self.portals_parameters["solution"]["exploration_ranges"]["fixed_gradients"]
         yminymax_atleast = self.portals_parameters["solution"]["exploration_ranges"]["yminymax_atleast"]
@@ -146,7 +155,7 @@ class portals(STRATEGYtools.opt_evaluator):
         print(">> PORTALS flags pre-check")
 
         # Check that I haven't added a deprecated variable that I expect some behavior from
-        IOtools.check_flags_mitim_namelist(self.portals_parameters, self.potential_flags, avoid = ["run", "read", "portals_transformation_variables"], askQuestions=askQuestions)
+        IOtools.check_flags_mitim_namelist(self.portals_parameters, self.potential_flags, avoid = ["run", "read", "portals_transformation_variables", "harvest"], askQuestions=askQuestions)
 
         key_rhos = "predicted_roa" if self.portals_parameters["solution"]["predicted_roa"] is not None else "predicted_rho"
 
@@ -154,21 +163,12 @@ class portals(STRATEGYtools.opt_evaluator):
         # Initialization
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-        if IOtools.isfloat(ymax):
-            ymax0 = copy.deepcopy(ymax)
+        ymax = self._expand_range(ymax, "ymax", key_rhos)
+        ymin = self._expand_range(ymin, "ymin", key_rhos)
 
-            ymax = {}
-            for prof in self.portals_parameters["solution"]["predicted_channels"]:
-                ymax[prof] = np.array( [ymax0] * len(self.portals_parameters["solution"][key_rhos]) )
-        
-        if IOtools.isfloat(ymin):
-            ymin0 = copy.deepcopy(ymin)
-
-            ymin = {}
-            for prof in self.portals_parameters["solution"]["predicted_channels"]:
-                ymin[prof] = np.array( [ymin0] * len(self.portals_parameters["solution"][key_rhos]) )
-
-        if enforce_finite_aLT is not None:
+        # enforce_finite_aLT caps the RELATIVE lower excursion (1.0 = down to zero gradient); it has no
+        # meaning for absolute ranges, which already carry the bound values
+        if (enforce_finite_aLT is not None) and limits_are_relative:
             for prof in ['te', 'ti']:
                 if prof in ymin:
                     ymin[prof] = np.array(ymin[prof]).clip(min=None,max=enforce_finite_aLT)
@@ -215,11 +215,22 @@ class portals(STRATEGYtools.opt_evaluator):
         else:
             print("\t- extrapointsModels already defined, not changing")
 
+        # CGYRO extra points harvested on idle nodes (transport.options.cgyro.run.load_balance
+        # strategy 'extra_points') are appended to Outputs/extra_points.csv; make the
+        # surrogates read it unless the user pointed extrapointsFile elsewhere
+        _lb = ((self.portals_parameters['transport']['options'].get('cgyro') or {}).get('run') or {}).get('load_balance') or {}
+        if _lb.get('strategy') == 'extra_points' and self.optimization_options['surrogate_options'].get('extrapointsFile') is None:
+            self.optimization_options['surrogate_options']['extrapointsFile'] = str(self.folder / 'Outputs' / 'extra_points.csv')
+            print(f"\t- load_balance 'extra_points': surrogates will also train on {self.optimization_options['surrogate_options']['extrapointsFile']}", typeMsg='i')
+
         # Make a copy of the namelist that was imported to the folder
         shutil.copy(self.portals_namelist, self.folder / "portals.namelist_original.yaml")
 
         # Write the parameters (after script modification) to a yaml namelist for tracking purposes
         IOtools.write_mitim_yaml(self.portals_parameters, self.folder / "namelist.portals.yaml")
+
+        # Evaluations of a previous launch are not plotted again while a restart walks through them (see save_figures)
+        self.evaluations_in_figures = self._evaluations_on_disk()
 
     def _define_reuse_models(self):
         '''
@@ -283,8 +294,37 @@ class portals(STRATEGYtools.opt_evaluator):
             dictStore["profiles_modified"] = PROFILEStools.gacode_state(self.folder / "Initialization" / "input.gacode_modified")
             dictStore["profiles_original"] = PROFILEStools.gacode_state( self.folder / "Initialization" / "input.gacode_original")
             cm = _dropped_derived(dictStore) if drop_derived else contextlib.nullcontext()
-            with cm, open(self.optimization_extra, "wb") as handle:
+            # Rewritten in full after every evaluation: write atomically so a kill mid-write (e.g. SLURM
+            # wall) cannot leave a truncated pickle that then breaks the resume
+            file_tmp = self.optimization_extra.with_name(self.optimization_extra.name + "_tmp")
+            with cm, open(file_tmp, "wb") as handle:
                 pickle_dill.dump(dictStore, handle, protocol=4)
+            file_tmp.replace(self.optimization_extra)
+
+    def _expand_range(self, y, name, key_rhos):
+        """
+        Exploration range as {channel: array over the predicted radii}. A scalar (int or float) applies
+        to all channels and radii; a dict is taken as is, but each predicted channel must be present
+        with one value per predicted radius (a frozen range from a previous MAESTRO beat built on a
+        different grid would otherwise give wrong-length bounds silently).
+        """
+        channels = self.portals_parameters["solution"]["predicted_channels"]
+        n_rhos = len(self.portals_parameters["solution"][key_rhos])
+
+        if IOtools.isfloat(y) or IOtools.isint(y):
+            return {prof: np.array([float(y)] * n_rhos) for prof in channels}
+
+        if not isinstance(y, dict):
+            raise TypeError(f"exploration_ranges.{name} must be a number or a dict {{channel: [per-radius values]}}, got {type(y).__name__}")
+
+        missing = [prof for prof in channels if prof not in y]
+        if missing:
+            raise KeyError(f"exploration_ranges.{name} lacks predicted channels {missing}")
+        for prof in channels:
+            if len(y[prof]) != n_rhos:
+                raise ValueError(f"exploration_ranges.{name}['{prof}'] has {len(y[prof])} values but {key_rhos} has {n_rhos} radii")
+
+        return {prof: np.array(y[prof], dtype=float) for prof in channels}
 
     def scalarized_objective(self, Y):
         """
@@ -422,6 +462,62 @@ class portals(STRATEGYtools.opt_evaluator):
 
             optimization_data.data.to_csv(optimization_data.file, index=False)
 
+    def after_evaluation(self, *args, **kwargs):
+        '''
+        Opt-in: refresh the saved figures with the evaluations done so far
+        '''
+
+        if self.portals_parameters["solution"].get("plot_after_each_evaluation", False):
+            self.save_figures()
+
+    def save_figures(self, dpi=120):
+        '''
+        Equivalent of `mitim_plot_portals <folder> --full --save <folder>/Outputs/figures_saved`, from inside the run
+        '''
+
+        # Plot only when there are new evaluations: a restarted run walks again through those already on disk
+        evaluated = self._evaluations_on_disk()
+        if evaluated == getattr(self, "evaluations_in_figures", None):
+            return
+
+        folder_save = self.folder / "Outputs" / "figures_saved"
+        print(f"\n- Saving figures of the {evaluated} evaluations so far to {IOtools.clipstr(folder_save)}", typeMsg="i")
+        time1 = datetime.datetime.now()
+
+        # Agg forced as in the script (a stale DISPLAY on a cluster node makes Qt abort), previous backend put back at the end
+        backend = matplotlib.get_backend()
+        matplotlib.use("Agg", force=True)
+
+        # A failure here must never stop the run
+        try:
+            from mitim_tools.misc_tools.GUItools import FigureNotebook
+
+            portals = PORTALSanalysis.PORTALSanalyzer.from_folder(self.folder)
+            portals.fn = FigureNotebook("PORTALS", geometry="1600x1000", show=False)
+            if isinstance(portals, PORTALSanalysis.PORTALSinitializer):
+                portals.plotMetrics(fig=None)
+            else:
+                portals.plotPORTALS(plot_transport_models=True, noshow=True)
+            portals.fn.save(folder_save, dpi=dpi, force_clean_folder=True)
+
+            self.evaluations_in_figures = evaluated
+            print(f"\t- Figures saved, took {IOtools.getTimeDifference(time1)}")
+        except Exception as e:
+            print(f"- Could not save the figures after this evaluation ({type(e).__name__}: {e}), run continues", typeMsg="w")
+        finally:
+            plt.close("all")
+            matplotlib.use(backend, force=False)
+
+    def _evaluations_on_disk(self):
+        '''
+        Number of evaluations with all their outputs in Outputs/optimization_data.csv
+        '''
+
+        file = self.folder / "Outputs" / "optimization_data.csv"
+        if not file.exists():
+            return 0
+        return int(pd.read_csv(file).drop(columns="source", errors="ignore").notna().all(axis=1).sum())
+
     def finalize_evaluation(self, *args, **kwargs):
         '''
         If the case has converged, do something
@@ -436,6 +532,21 @@ class portals(STRATEGYtools.opt_evaluator):
         powerstate.profiles_transport.write_state(self.folder / "Outputs" / f"input.gacode_transport_final_{suffix}")
         
         print(f"\n- Final profiles (iteration {portals.ibest}) written to Outputs/input.gacode_final_{suffix} and Outputs/input.gacode_transport_final_{suffix}", typeMsg="i")
+
+        # Push the staged harvest records to the user's central file (MAESTRO beats set push=False and let MAESTRO push once)
+        harvest = self.portals_parameters.get("harvest", {})
+        if harvest.get("enabled", False) and harvest.get("push", True):
+            from mitim_tools.harvest_tools import HARVESTtools
+            try:
+                HARVESTtools.harvest_database(harvest.get("file")).push([self.folder / "Outputs" / "harvest"])
+            except Exception as e:
+                print(f"- harvest push failed ({type(e).__name__}: {e}); staging kept in Outputs/harvest, push later with `mitim_harvester {self.folder}`", typeMsg="w")
+
+        # Opt-in: drop the CGYRO restart blobs of every evaluation but the result one (only on convergence, so a run
+        # stopped by maximum_iterations can still be extended with warm starts)
+        if kwargs.get("converged", False) and self.portals_parameters["transport"]["options"].get("cgyro", {}).get("prune_restarts_at_convergence", False):
+            from mitim_modules.portals.scripts.prune_portals import prune_cgyro_restarts
+            prune_cgyro_restarts(self.folder, portals.ibest, apply=True)
 
 def runModelEvaluator(
     self,
@@ -554,7 +665,7 @@ def map_powerstate_to_portals(powerstate, dictOFs):
 
     return dictOFs
 
-def analyze_results(self, plotYN=True, fn=None, cold_start=False, analysis_level=2, onlyBest=False, tabs_colors=0,):
+def analyze_results(self, plotYN=True, fn=None, cold_start=False, analysis_level=2, onlyBest=False, tabs_colors=None,):
     if plotYN:
         print("\n *****************************************************")
         print("* MITIM plotting module - PORTALS")
