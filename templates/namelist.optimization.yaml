@@ -16,6 +16,7 @@ problem_options:
 evaluation_options:
   parallel_evaluations: 1   # Number of model evaluations to run concurrently (>1 uses multiprocessing)
   train_Ystd: null          # Fixed observation noise; null = infer from the model
+  backup_tabular: true      # At startup, copy Outputs/optimization_data.csv to optimization_data_backup_<timestamp>.csv
 
 # -----------------------------------------------------------------
 # Convergence criteria for the Bayesian Optimization loop

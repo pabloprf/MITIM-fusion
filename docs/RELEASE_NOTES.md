@@ -4,7 +4,10 @@ DESCRIPTION
 
 ### New Features
 
-*   💥 **NEW FEATURE**, descriptions
+*   💾 **Startup backup of `optimization_data.csv`.** Each optimization start copies the existing tabular to
+    `Outputs/optimization_data_backup_<YYYYmmdd-HHMMSS>.csv` before it can be overwritten (cold start), cleaned
+    (`_validate`) or rewritten, so a file truncated by a job killed mid-write can be restored.
+    `evaluation_options.backup_tabular: false` turns it off.
 
 
 ### Bug Fixes

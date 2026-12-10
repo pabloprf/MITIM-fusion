@@ -905,10 +905,18 @@ class optimization_data:
         outputs,
         file,
         forceNew=False,
+        backup=False,
     ):
         # If start from scratch, overwrite the tabular, otherwise there's risk of error if not all OFs coincide, that's why forceNew
 
         self.file = IOtools.expandPath(file)
+
+        # Opt-in: keep a timestamped copy of an existing tabular before anything (forceNew, _validate, later writes) can change it
+        if backup and self.file.exists() and self.file.stat().st_size > 0:
+            import shutil, datetime
+            backup_file = self.file.parent / f"{self.file.stem}_backup_{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}{self.file.suffix}"
+            shutil.copy2(self.file, backup_file)
+            print(f"\t* Backed up {self.file.name} to {backup_file.name}")
         self.inputs = inputs
         self.outputs = outputs
 

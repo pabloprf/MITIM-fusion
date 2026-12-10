@@ -628,6 +628,7 @@ class MITIM_BO:
                 self.outputs,
                 file=self.folderOutputs / "optimization_data.csv",
                 forceNew=forceNewTabulars,
+                backup=self.optimization_options["evaluation_options"].get("backup_tabular", True),
             )
 
             # If the file turned out to be empty, I will force it to be new
