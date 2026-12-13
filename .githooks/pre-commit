@@ -1,0 +1,24 @@
+#!/bin/bash
+# Refuses a commit whose ADDED lines carry personal content: a path inside someone's home folder,
+# or anything matching the developer's own private list. This repository is public.
+#
+# Activate once per clone:   git config core.hooksPath .githooks
+# Private extra patterns (never committed): one extended regex per line in  .git/info/personal_patterns
+# Deliberate exception for one commit:      git commit --no-verify
+pattern='/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/'
+extra="$(git rev-parse --git-common-dir)/info/personal_patterns"
+[ -f "$extra" ] && pattern="$pattern|$(grep -v '^[[:space:]]*\(#\|$\)' "$extra" | paste -sd'|' -)"
+
+found=0
+while IFS= read -r -d '' f; do
+  [ "$f" = ".githooks/pre-commit" ] && continue
+  hits=$(git diff --cached -U0 --no-color -- "$f" | grep -E '^\+[^+]' | grep -nE -- "$pattern")
+  if [ -n "$hits" ]; then
+    echo "personal content in $f:"; echo "$hits" | cut -c1-160 | sed 's/^/    /'; found=1
+  fi
+done < <(git diff --cached --name-only -z --diff-filter=AM)
+
+if [ $found -ne 0 ]; then
+  echo "Commit refused: replace the lines above with generic wording (or use --no-verify if they are intended)."
+  exit 1
+fi
