@@ -271,7 +271,7 @@ def integrate_definite(x, y, rangex=None):
         try:
             return np.trapezoid(y, x=x)
         except AttributeError:
-            return np.trapezoid(y, x=x)
+            return np.trapz(y, x=x)
     else:
         return 0
 

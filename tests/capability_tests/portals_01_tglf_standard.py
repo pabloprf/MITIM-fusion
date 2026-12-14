@@ -102,6 +102,8 @@ portals_fun.portals_parameters["transport"]["options"]["tglf"]["run"]["extraOpti
 portals_fun.portals_parameters["transport"]["options"]["neo"]["run"]["code_settings"] = "Sonic"
 portals_fun.portals_parameters["transport"]["options"]["neo"]["run"]["extraOptions"] = {"N_XI": 25}
 
+portals_fun.portals_parameters["transport"]["in_process"] = True
+portals_fun.portals_parameters["transport"]["evaluator_instance_attributes"]["neoclassical_model"] = None
 # ---------------------------------------------------------------------------------------------------------------------
 # 2. Prepare the plasma state and the run
 # ---------------------------------------------------------------------------------------------------------------------

@@ -1003,8 +1003,9 @@ def xsec_area_RZ(R,Z):
         Z0 = np.max(Z[i,:]) - np.min(Z[i,:])
         try:
             xsec_area.append(np.trapezoid(R[i], Z[i]))
-        except AttributeError:
-            xsec_area.append(np.trapezoid(R[i], Z[i]))
+        except AttributeError: #NumPy < 2
+            #xsec_area.append(np.trapezoid(R[i], Z[i]))
+            xsec_area.append(np.trapz(R[i], Z[i]))
 
     xsec_area = np.array(xsec_area)
 
