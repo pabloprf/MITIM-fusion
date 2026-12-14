@@ -22,31 +22,6 @@ Public docs: https://mitim-fusion.readthedocs.io
 
 ## 0. Repository layout
 
-```
-src/
-  mitim_tools/             # standalone interfaces to external codes + utilities
-    gacode_tools/          # TGLF, NEO, CGYRO, TGYRO, profiles_gen wrappers
-    transp_tools/          # TRANSP wrapper
-    eped_tools/            # EPED + EPED-NN
-    gs_tools/              # FREEGS / VMEC equilibrium tools
-    opt_tools/             # generic Bayesian-optimization framework (MITIM_BO)
-    simulation_tools/      # SLURM / SSH / mitim_job submission, in-process libs
-      gk_control/          # gyrokinetic run control: watchdog, cost guard, rescue, extra points, live state, marker names
-    plasmastate_tools/     # mitim_state object
-    surrogate_tools/       # NN / GP utilities (e.g. EPED-NN)
-    misc_tools/            # FARMINGtools, IOtools, LOGtools, GUItools, GRAPHICStools
-  mitim_modules/           # high-level workflows built on mitim_tools
-    portals/               # PORTALS surrogate-based BO loop
-    maestro/               # MAESTRO multi-beat orchestrator
-    powertorch/            # transport-evaluator dispatch + STATEtools
-    vitals/                # VITALS validation workflow
-    freegsu/               # FreeGS-based equilibrium optimization
-templates/                 # YAML namelists + config_user_example.json
-tests/                     # unit tests + capability_tests/ teaching scripts
-tests/capability_tests/    # standalone teaching scripts (see §9; replaced tutorials/)
-docs/                      # Sphinx sources for readthedocs
-```
-
 CLI entry points are declared in `pyproject.toml` under `[project.scripts]`. The
 ones you will use most:
 
@@ -243,8 +218,9 @@ pa.plotPORTALS(...)        # full FigureNotebook with all tabs
 
 ### 3.6 Interpreting common results
 
-- **Residual** (Outputs/optimization_results.out, "Sum of residuals" column):
-  channel-summed |Q_target − Q_predicted|/Q_target across rhos. The run stops
+- **Residual** (Outputs/optimization_results.out): the L2 norm of (target − transport) over all
+  channels and radii, divided by the number of terms; an absolute mismatch, not relative to the
+  target (`PORTALStools.calculate_residuals`). The run stops
   when this drops by `maximum_value` (default `5e-3` ⇒ 200× reduction
   from iter 0) OR Ricci metric < `ricci_value` (0.05 default) OR DVs stop
   varying for `minimum_inputs_variation` consecutive iters. **Only the Ricci
@@ -282,9 +258,10 @@ beats: ["transp", "eped", "portals", "eped", "portals"]
 = *spin up TRANSP equilibrium → solve pedestal with EPED → run PORTALS core
 prediction → re-solve EPED with the new pressure → re-run PORTALS to
 self-consistency*. Other beat types: `transp_soft`, `transp_final`,
-`portals_soft`, `eped_initializer`, `lengyel`, `sharpness`, **`confinement`
-(sets the temperature BC by minimizing over T_bc until a target H-factor —
-`H98y2` or `H89p` — is matched; sources stay frozen during the scan)**. Each beat defines
+`portals_soft`, `eped_initializer`, `lengyel`, and `bc` (sets the boundary condition; its
+`parameters_prepare.method` is `confinement`, `sharpness` or `betap`. `confinement` minimizes over
+T_bc until a target H-factor, `H98y2` or `H89p`, is matched; sources stay frozen during the scan.
+The old beat types `sharpness` and `confinement` raise an error). Each beat defines
 `prepare()`, `run()`, `interpret()`, and merges its output into a frozen
 `profiles_with_engineering_parameters` that the next beat starts from.
 
@@ -313,7 +290,7 @@ Top-level sections:
 - `maestro.beats: [...]` — the ordered chain.
 - `maestro.<beat_name>`: per-beat config. Every beat has:
   - `beat_type`: maps to a beat class (`transp`, `eped`, `portals`, `lengyel`,
-    `sharpness`, `eped_initializer`).
+    `bc`, `eped_initializer`).
   - `base_module`: optional pointer to another beat's config to inherit from
     (`portals_soft` inherits from `portals` and overrides only the relaxed
     knobs).
@@ -349,7 +326,7 @@ mitim_run_maestro <folder> --namelist nl.yaml \
 Re-running with the same folder is idempotent: each beat checks for its output
 file and skips when present. The *first* beat that needs to run forces every
 later beat to cold-start (state has changed). To force a particular beat to
-re-run, delete its `Beats/Beat_<n>/beat_results/` output file.
+re-run, delete its `Beats/Beat_<n>/beat_results/input.gacode` (the only file the check looks for).
 
 ### 4.4 Folder layout produced
 
@@ -367,7 +344,7 @@ re-run, delete its `Beats/Beat_<n>/beat_results/` output file.
     Beat_3/                     # portals: run_portals/ (full PORTALS subtree, see §3.4) + beat_results/
     Beat_4/
     Beat_5/
-  maestro.namelist.actual.yaml  # exact namelist used (post-preprocess)
+  maestro.namelist.actual.yaml  # the user namelist as read, written before the beats run (NOT post-preprocess; rewritten at every invocation)
 ```
 
 ### 4.5 Reading + plotting results
