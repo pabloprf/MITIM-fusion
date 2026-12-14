@@ -31,7 +31,7 @@ evidence from the files why they differ.**
 
 The repo `CLAUDE.md` (§3 PORTALS, §5 shared concepts) is your background
 briefing. This prompt adds the forensic detail it does not carry. Line numbers
-below refer to MITIM-fusion at commit `a25813cf` (2026-12-10); if a line has
+below refer to MITIM-fusion at commit `2238ba6f` (2026-12-14); if a line has
 moved, grep the quoted name.
 
 ---
@@ -46,7 +46,11 @@ moved, grep the quoted name.
   - `mitim_plot_portals <run>` builds the analyzer without `folderAnalysis` (`read_portals.py:107`), and `--save`
     with no value writes to `<run>/figures_plotting_save`. Without `--save`/`--noshow` it ends in an interactive
     `embed()` (`read_portals.py:195-196`) and hangs the shell. Do not run it on the user's run folders; hand over the command,
-    or run it on a scratch copy with `--save <scratch folder>`.
+    or run it on a scratch copy with `--save <scratch folder>`. Never pass `--fix`: it rewrites
+    `Outputs/optimization_object.pkl` (`STRATEGYtools.clean_state`, `read_portals.py:99-101`). Several folders in one
+    call give one notebook tab per run (useful to hand over for a comparison).
+  - `PORTALSmain.finalize_evaluation` itself calls `from_folder` without `folderAnalysis` (`PORTALSmain.py:527`),
+    so a finished run normally already has `<run>/Analysis/`. That folder is not your doing.
 - **No runs, no cluster.** Do not launch PORTALS/TGLF/CGYRO, do not ssh. If the answer needs files that are only on
   the cluster, say exactly which files and stop (see "Which question needs which files").
 - **Where you write**: scripts and figures go where the caller says; otherwise in a scratch folder. Nothing loose in
@@ -67,14 +71,28 @@ moved, grep the quoted name.
 - PORTALS looks for the gradients `aLte_i, aLti_i, aLne_i, ...` (the DVs, one per channel and predicted radius) at
   which transport (turbulent + neoclassical) equals the target flux, per channel and radius.
 - The first `initial_training` evaluations (template: 5) come from simple relaxation; later ones from the surrogate
-  (`source` column of the csv: `training` / `acquisition` / `local_optima`).
+  (`source` column of the csv: `training` / `acquisition` / `local_optima_round_<N>`, `STRATEGYtools.py:1056, 1259,
+  1565`; empty in old csvs).
+- The csv `Iteration` column is the EVALUATION index (0..N-1, same N as `Evaluation.<N>` and `input.gacode.<N>`),
+  not the BO iteration. Every output column is followed by its `_std` (1 sigma) (`BOgraphics.py:922-931`).
 - Radius index `_i` in every name is 1-based over the predicted radii; position 0 is the axis and is skipped
   (`PORTALSmain.py:627`). Map it with `pa.rhos` / `pa.roa`, or with `solution.predicted_rho` / `predicted_roa`.
-- Fluxes in the files are in REAL units: `Qe`, `Qi` in MW/m^2; `Ge` is the convective flux `Ce` in MW/m^2, not a
-  particle flux (`TARGETStools.py:139`, `PORTALStools.py:391-407`); `Mt` in J/m^2; `Qie` in MW/m^3.
-- Residual = `(1/N) * ||target - (turb + neoc)||_2` over all channels and radii, N = channels x radii, in MW/m^2
-  (`PORTALStools.py:503-510`). The csv column `maximization_objective` is MINUS that. It is absolute, not relative:
+- Fluxes in the files are in REAL units: `Qe`, `Qi` in MW/m^2; `Ge` is the convective flux
+  `Ce = (3/2) * Te[keV] * Gamma_e[1e20/m^2/s]` in MW/m^2, not a particle flux (`PLASMAtools.py:250-258`,
+  `TARGETStools.py:139`, `PORTALStools.py:391-407`); the particle flux itself is `ps.plasma["Ge1E20m2"]` (target)
+  and `Ge1E20m2_tr_*` (transport). `Mt` in J/m^2; `Qie` in MW/m^3.
+- **Impurity channel (`nZ`)**: `GZ_*` transport columns are the impurity convective flux `CZ` (MW/m^2) multiplied by
+  `1/fImp_orig`, with `fImp_orig = fZ_axis / solution.fZ0_as_weight` (`TRANSPORTtools.py:494-502`,
+  `PORTALSinit.py:99-104`; launch log: "has original central concentration of ..."). Undo that factor before
+  comparing `GZ` with a physical flux. With `impurity_trick: true` the surrogate fits `GZ/nZ`.
+- Residual = `(1/N) * ||target - (turb + neoc)||_2` over all channels and radii, N = channels x radii
+  (`PORTALStools.py:503-507`). Each channel is first multiplied by `solution.scalar_multipliers` (order
+  `[Qe,Qi,Ge,GZ,Mt]`), so it is in MW/m^2 only when every multiplier is 1 and there is no `w0` channel (`Mt` in J/m^2
+  enters the same norm). The csv column `maximization_objective` is MINUS that. It is absolute, not relative:
   a cold plasma with small fluxes scores a small residual.
+- With `solution.turbulent_exchange_as_surrogate: true` the matched targets are `Qe_tar + Qie` and `Qi_tar - Qie`,
+  with `Qie_tr_turb_<i>` (MW/m^3) volume-integrated to MW/m^2 first (`computeTurbExchangeIndividual`,
+  `PORTALStools.py:420-450`). The csv `Qe_tar_<i>` alone is then not the matched target.
 
 ---
 
@@ -85,7 +103,7 @@ Four things STOP a run. Only one makes it CONVERGED.
 | # | Criterion | Namelist key (`optimization_options.convergence_options`) | Code |
 |---|---|---|---|
 | 1 | Iteration cap | `maximum_iterations` (PORTALS template 50) | `STRATEGYtools.py:742-745`, prints `Last iteration has been reached` |
-| 2 | Residual target | `stopping_criteria_parameters.maximum_value` (5e-3) with `maximum_value_is_rel: true` | `STRATEGYtools.py:2145-2159` |
+| 2 | Residual target | `stopping_criteria_parameters.maximum_value` (5e-3) with `maximum_value_is_rel: true`: threshold = 5e-3 x residual of EVALUATION 0, a 200x drop | `STRATEGYtools.py:2091-2099, 2145-2159` |
 | 3 | Inputs stagnate | `minimum_inputs_variation: [10, 5, 0.1]` | `STRATEGYtools.py:2161-2185` |
 | 4 | Ricci metric | `ricci_value` (0.05), `ricci_d0` (2.0), `ricci_lambda` (0.5) | `PORTALStools.py:343-362` |
 
@@ -94,12 +112,22 @@ Four things STOP a run. Only one makes it CONVERGED.
   `check_stopping_criteria` sets `self.converged` from that verdict, not from the stop flag
   (`STRATEGYtools.py:955-964`). Template comment: `namelist.portals.yaml:964-965`.
 - The Ricci metric compares transport and target per cell in units of their combined uncertainty
-  (`PLASMAtools.py:92-129`). A 1% mismatch can fail it and a large mismatch on a noisy cell can pass.
+  (`PLASMAtools.py:92-129`). A 1% mismatch can fail it and a large mismatch on a noisy cell can pass. Per cell:
+  `d = |y_tr - y_tar| / sqrt(sigma_tr^2 + sigma_tar^2)`, `R = 0.5*(tanh((d - d0)/lambda) + 1)` (0 agree, 1 disagree),
+  weight `S = exp(-(sigma_tr + sigma_tar)/(|y_tr| + |y_tar|))`, and `chiR = sum(R*S)/sum(S)` in [0, 1]. With the
+  template values, converged means the precision-weighted fraction of cells beyond ~2 sigma is below 5%; noisy
+  cells get small weight.
+- **The sigmas, by default** (read the `_std` csv columns, never assume): target std = `target.options.percent_error`
+  (1) % of |target| (`TARGETStools.py:144-149`); TGLF std from the scan trick (`use_scan_trick_for_stds: 0.02`, a
+  +/-2% gradient scan), or `percent_error` 5% without it; NEO 10% of |flux| (`transport_neo.py:76-80`); QuaLiKiz 10%.
 - **A low residual is not a goal and not the test.** Never call a Ricci-converged run "poorly converged" or "still
   improving" because of its residual, and never propose to disable `ricci_value` or re-run to lower the residual.
 - **Sign trap of criterion 2**: the objective is the maximized `-residual` (< 0) and the test is
   `best > maximum_value`. With `maximum_value_is_rel: false` the threshold must be NEGATIVE; a positive absolute
-  value silently disables the test. The relative form handles the sign (`STRATEGYtools.py:2091-2099`).
+  value silently disables the test. The relative form handles the sign (`STRATEGYtools.py:2091-2099`). The generic
+  `templates/namelist.optimization.yaml` defaults differ from the PORTALS ones (`maximum_value: -0.001`,
+  `maximum_value_is_rel: false`, `minimum_inputs_variation: [10, 3, 0.01]`, `maximum_iterations: 5`): read the values
+  the run actually used.
 - **Where the verdict is persisted**:
   - `MITIM_BO.converged` inside `Outputs/optimization_object.pkl` (the object is pickled whole by `save()`,
     `STRATEGYtools.py:966-1007`). Pickles written before commit `1868ede36` (2026-10-12) may have no such
@@ -112,20 +140,28 @@ Four things STOP a run. Only one makes it CONVERGED.
     that wording and read the Ricci line.
 - **Converged vs stopped at `maximum_iterations`**: converged = the last `Best Ricci metric` is below its
   threshold. Hit the cap = `Last iteration has been reached` with Ricci above threshold, and the csv has
-  `initial_training + maximum_iterations` rows or close to it (count unverified for batch acquisitions).
+  `initial_training + maximum_iterations * points_per_step` rows (`acquisition_options.points_per_step`, default 1),
+  plus up to `n_optima` (10) rows per local-optima round when `local_optima_options.apply: true`.
 - **Finished is not converged.** `Outputs/input.gacode_final_<YYYYMMDD>` is written at the end of ANY run that
-  reaches the end, for the best evaluation (`PORTALSmain.py:521-534`, called at `STRATEGYtools.py:888`).
+  reaches the end, for the best evaluation (`PORTALSmain.py:521-532`, called at `STRATEGYtools.py:888`). The date
+  is that of finalization; a run finalized again after a resume carries a second file with a later date: use the
+  latest.
 - **For a minimal copy (only `Outputs/`)**, in order of cost:
   1. `grep -n "Best Ricci metric\|Optimization stopped\|Last iteration" <run>/Outputs/optimization_log.txt | tail -5`.
   2. Recipe A below: `pa.chiR_Ricci` (one value per evaluation, recomputed from the stored powerstates,
      `PORTALSanalysis.py:349-372`) against `pa.chiR_Ricci_thr`.
   3. Recipe A, last lines: `bo.check_stopping_criteria(); bo.converged`. This re-runs the run's own stopping
-     function in memory on the stored data (what `prune_portals.resolve_result` does, `prune_portals.py:82-95`).
-     Do not use `hasattr(bo, "convergence_verdict")` as an age test: reading the results already sets it
-     (`BOgraphics.py:1376-1385`).
-- **Which evaluation is "best"**: `pa.ibest = res.best_absolute_index` is the argmin of what the stopping function
-  returns: the Ricci metric when Ricci has converged, the residual otherwise (`PORTALStools.py:364-372`).
-  Say which one applies.
+     function in memory on the stored data and sets `converged` from the Ricci verdict (`STRATEGYtools.py:955-964`).
+     Always call it: `bo.converged` before the call is the PICKLED value. Do not use
+     `hasattr(bo, "convergence_verdict")` as an age test: reading the results already sets it
+     (`BOgraphics.py:1381-1390`). For the same reason `prune_portals.resolve_result` (`prune_portals.py:89-94`)
+     skips the re-run and returns the pickled `converged`.
+- **Which evaluation is "best"**: `pa.ibest = res.best_absolute_index` is the `nanargmin` of what the stopping
+  function returns (`PORTALStools.py:364-372`, `BOgraphics.py:1390`): the Ricci metric only when Ricci is met and
+  NO default criterion (residual target, stagnating DVs) is; otherwise the default criteria's values. Those are the
+  residual when `maximum_value` is set, but with `maximum_value: null` and `minimum_inputs_variation` set they are
+  the DV-variation metric, so `ibest` is then the argmin of DV variation, not of the residual
+  (`STRATEGYtools.py:2125-2139, 2185`). Say which one applies.
 
 ---
 
@@ -138,12 +174,15 @@ Four things STOP a run. Only one makes it CONVERGED.
   input.gacode                     # seed, if the launcher kept it here
   Outputs/
     optimization_data.csv          # one row per evaluation: Iteration, DVs, fluxes, targets, stds, maximization_objective, source
-    optimization_results.out       # header "MITIM version", baseline DVs, DV ranges; per "Evaluation N": x, y [lo,hi], y (model)
+    optimization_results.out       # header "MITIM version 0.2", start time, DV ranges; per "Evaluation N": x, then y [+/-2 sigma], y (model) [surrogate bounds], y (rel diff, %), each with an "L2-norm =" line; "Prediction N" blocks are surrogate-only
     optimization_log.txt           # driver log (absent with --no-log-file): Ricci lines, stop message, Tracebacks
     optimization_object.pkl        # the MITIM_BO object: namelist as used, bounds, surrogates (steps), converged
     optimization_extra.pkl         # one powerstate per evaluation (profiles, fluxes, targets, GB units)
-    timing.jsonl                   # {"script": "Init" | "Surr @ k" | "Eval @ k", "duration_s": ...}
-    surrogate_data.csv             # surrogate training table: Model, y, yvar, x_names, x0.. (units unverified)
+    timing.jsonl                   # {"script": "Init" | "Surr @ k" | "Eval @ k", "t_start", "ts_end", "duration_s"}; k = BO iteration
+    surrogate_data.csv             # surrogate training table: Model, y (GB units), yvar, x_names, x0.. (previous one kept as .bak)
+    optimization_data_backup_<YYYYMMDD-HHMMSS>.csv  # copy taken at every MITIM_BO restart (backup_tabular: true)
+    figures_saved/                 # PNGs refreshed every evaluation, when solution.plot_after_each_evaluation: true
+    extra_points.csv               # CGYRO load_balance strategy 'extra_points': extra surrogate training data
     portals_profiles/input.gacode.<N>             # state handed to transport at evaluation N (after postprocessing)
     portals_profiles/input.gacode.<N>_unmodified  # PORTALS state at evaluation N, before postprocessing
     input.gacode_final_<YYYYMMDD>            # best evaluation, PORTALS state (written at the end of the run)
@@ -164,6 +203,19 @@ Four things STOP a run. Only one makes it CONVERGED.
 - `input.gacode.<N>` vs `_unmodified`: read from `TRANSPORTtools.py:555-556, 748-754`. With no
   `profiles_postprocessing_fun` they are the same state (checked: `input.gacode.8` == `input.gacode_final_*` in a
   run with none). With lumping, use `_unmodified`, `input.gacode_final_*` or `pa.extractProfiles()` for results.
+- **`fluxes_turb.json` / `fluxes_neoc.json`** are in GB units (`TRANSPORTtools.py:13-96`): `fluxes_mean` and
+  `fluxes_stds` of `QeGB, QiGB, GeGB` (PARTICLE flux / Ggb), `GZGB, MtGB` (+ `QieGB`), one value per predicted
+  radius; `additional_info` has `rho`, `roa`, `Qgb` (MW/m^2), `aLte`, `aLti`, `aLne`, `targets_GB` (computed before
+  transport), `averaging` and `cost` (GK only, per radius; null otherwise). Real units = GB x Qgb / Ggb / Pgb / Sgb.
+- **Flux-JSON cache**: when both JSONs already exist in an evaluation folder, transport is NOT run again; the log
+  says "Reusing cached flux JSONs" (`TRANSPORTtools.py:155-197`). The training evaluations normally reuse the pair
+  copied from the simple-relax steps, so their `Execution/Evaluation.<N>/` may hold no new TGLF/CGYRO run.
+- **`surrogate_data.csv` `y`** is the transport output divided by its GB unit (`output_transform_portals`,
+  `PORTALStools.py:151-242`): Qe/Qi by `Qgb`, Mt by `Pgb`, Ge/GZ by `Qgb_convection` = 1.5 Qgb (GZ further by the
+  impurity factor); `yvar` is a variance; `x0..` are the physics-informed variables named in `x_names`.
+- **Missing CGYRO restarts** are expected after `mitim_prune_portals --apply` or
+  `transport.options.cgyro.prune_restarts_at_convergence: true`: every `bin.cgyro.restart*` except the result
+  evaluation's is deleted; outputs, traces, inputs and `fluxes_*.json` stay (`prune_portals.py:1-14`).
 
 **Which question needs which files**
 
@@ -176,7 +228,8 @@ Four things STOP a run. Only one makes it CONVERGED.
 | Surrogate prediction vs transport at a point | `optimization_results.out` (`y (model)`), pickle with `steps` | yes, unless slim |
 | TGLF spectra, NEO detail, CGYRO traces, averaging flags | `Execution/Evaluation.<N>/transport_simulation_folder/` | NO: full tree, on the cluster |
 | Simple-relax trajectory of an unfinished start | `Initialization/.../powerstate.pkl` | yes |
-| Wall time per evaluation | `timing.jsonl` | yes |
+| Wall time per BO iteration (whole batch; `Init` = all simple relax) | `timing.jsonl` | yes |
+| GK cost per evaluation and radius | `fluxes_turb.json` `additional_info.cost` | NO: full tree |
 
 When the copy cannot answer, say: "this copy cannot answer that; it needs `<path>` from the full tree", and stop.
 
@@ -195,6 +248,10 @@ When the copy cannot answer, say: "this copy cannot answer that; it needs `<path
    `predicted_channels`, `exploration_ranges`, `target.options.targets_evolve` and `force_zero_particle_flux`,
    `profiles_postprocessing_fun` (global and per backend), `initial_training`, `convergence_options`,
    `strategy_options.AllowedExcursions`. Boundary condition = the seed profile value at the last predicted radius.
+   Template defaults, for spotting what a run changed: `predicted_rho: [0.35, 0.55, 0.75, 0.875, 0.9]`
+   (`predicted_roa` wins if both are set), `predicted_channels: ["te","ti","ne"]`, `ymin: 1.0`, `ymax: 3.0`,
+   `yminymax_atleast: [0,2]`, TGLF `code_settings: "SAT3"`, NEO `"Sonic"`, `targets_evolve: ["qie","qrad","qfus"]`,
+   `targets_resolution: 20`, `optimizers: ["sr","root"]`, `AllowedExcursions: [0.0, 0.0]`.
    Version: the header of `optimization_results.out` carries only "MITIM version X"; no commit hash was found in
    the PORTALS outputs (the harvest file records one per run).
 4. **Results** from the best evaluation (say which index and by which measure): profiles and gradients at the
@@ -205,7 +262,10 @@ When the copy cannot answer, say: "this copy cannot answer that; it needs `<path
    - DVs at the edge of the exploration range: compare the DV columns of the best row with
      `bo.optimization_options["problem_options"]["dvs_min"/"dvs_max"]` (same numbers as the "aLte_1 from X to Y"
      header of `optimization_results.out`). A DV on a bound means the range, not the physics, set the answer.
-     With `AllowedExcursions` non-zero the bounds may have moved during the run (how to read the moved bounds: unverified).
+     Test against these ORIGINAL bounds (also `bo.bounds_orig`), never against `bo.bounds`: that dict holds the
+     current bounds, widened after every iteration to contain every evaluated point and, with
+     `initialization_options.expand_bounds: true` (default), the simple-relax points (`STRATEGYtools.py:567-575,
+     1272, 1578-1585`; `SBOcorrections.upgradeBounds`). A DV on a `bo.bounds` edge is therefore expected.
    - Surrogate vs transport at the last acquisition points: `y` against `y (model)` in `optimization_results.out`
      (`nan` for training points).
    - Residual and Ricci history non-monotonic or jumping late; best evaluation far from the last one.
@@ -249,8 +309,14 @@ import matplotlib.pyplot as plt
 fig = plt.figure(figsize=(15, 8)); pa.plotMetrics(fig=fig); fig.savefig(f"{scratch}/metrics.png", dpi=120)
 ```
 `ps.plasma[...]` tensors are `[batch, radius]` with radius 0 = axis: use `[0, 1:]`. To quote a flux in GB units,
-divide the MW/m^2 value by `ps.plasma["Qgb"]` and say so (the `QeGB`/`QiGB`/`CeGB` keys exist; whether they hold
-target or transport is unverified).
+divide the MW/m^2 value by `ps.plasma["Qgb"]` and say so. The `QeGB`, `QiGB`, `GeGB` (particle, / `Ggb`), `CeGB`
+(`Ce/Qgb`, = 1.5 x the particle-GB flux), `MtGB` keys hold the TARGET (`TARGETStools.py:155-161`).
+GB units (`PLASMAtools.gyrobohmUnits`): `Ggb = ne_20 * (rho_s/a)^2 * c_s` [1e20/m^2/s], `Qgb = Ggb * Te_keV *
+0.0160218` [MW/m^2], `Pgb = ne_20 * (rho_s/a)^2 * Te_keV * 0.0160218 * a * 1e6` [J/m^2], `Sgb = Qgb/a` [MW/m^3];
+rho_s, c_s from local Te, `B_unit` and the deuterium mass whatever the first ion (`STATEtools.py:671-689`).
+`pa.points_Ricci[k]` gives `[transport, target, transport_std, target_std]` per cell exactly as Ricci sees them.
+When `from_folder` returns a `PORTALSinitializer` (no `ibest`, `resM` or Ricci), it still has `.powerstates` (one
+per simple-relax step, `.n_trajectories` for batched relax), `.profiles`, `.rhos` and `plotMetrics()`.
 
 **B. Per-cell mismatch from the csv, no MITIM needed** (executed)
 ```python
@@ -262,6 +328,9 @@ sd = np.sqrt(r[f"Qe_tr_turb_{i}_std"]**2 + r[f"Qe_tr_neoc_{i}_std"]**2 + r[f"Qe_
 pct, d = (tr - tar) / tar, abs(tr - tar) / sd
 ```
 `-df.maximization_objective` reproduces `pa.resM` (checked to all digits, `scalar_multipliers` = 1).
+Pitfalls: with `target.options.force_zero_particle_flux: true` the Ge target and its std are exactly 0, so `pct`
+divides by zero: quote the Ge mismatch in MW/m^2 or in sigma. With `turbulent_exchange_as_surrogate: true` the
+heat targets need the volume-integrated `Qie` term (see the mental model); use `pa.points_Ricci` instead.
 
 **C. Profiles of one evaluation** (executed)
 ```python
@@ -338,6 +407,13 @@ namelists, not from folder names alone.
   then not 0 and `ibest` may be clamped to the last available one; the analyzer prints a warning. Report it.
 - **`optimization_extra.pkl` holds more integer keys than evaluations**; the analyzer stops at the first non-dict
   entry (`PORTALSanalysis.py:183-191`). Use `pa.ilast`, not the key count.
+- **Resumed runs rewrite the csv**: every MITIM_BO restart (not the analyzer) first copies the csv to
+  `optimization_data_backup_<timestamp>.csv`, then drops rows whose first DV is NaN and renumbers `Iteration`
+  (`BOgraphics.py:913-919, 944-992`). The oldest backup shows the table before the first resume.
+- **Pickle without `optimization_object`**: if the MITIM_BO object could not be pickled whole, it was saved without
+  it (log: "Problem saving ... trying without the optimization_object", `STRATEGYtools.py:991-995`); take the
+  namelist from `namelist.portals.yaml` then, and expect the analyzer to be limited.
+- **Identical fluxes in two evaluations** can be the flux-JSON cache (see the on-disk map), not physics.
 - **`derived["Pfus"]` and `Q` can be 0 by design** (D-only plasmas, or runs with zeroed source blocks). Do not
   read it as a failure.
 - **Never re-run a code to change a figure.** For anything built on TGLF/CGYRO outputs use `cold_start=False`.
