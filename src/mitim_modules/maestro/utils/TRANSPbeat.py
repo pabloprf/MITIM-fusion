@@ -146,7 +146,7 @@ class transp_beat(beat):
                 shot will be 5 digits that depend on the last subfolder
                     e.g. run_cmod1 -> '94351', run_cmod2 -> '94352', run_d3d1 -> '72821', etc
                 letter will depend on username in this machine, if it can be found
-                    e.g. pablorf -> 'P"
+                    e.g. jsmith -> 'J"
         - transp_namelist is a dictionary with the keys that I want to be different from the defaults
             (mitim_tools/transp_tools/NMLtools.py: _default_params())
         '''
@@ -726,7 +726,7 @@ class transp_beat(beat):
 
           - gaussian_sources (prescribed_at_output=True): the Pe/Pi gaussians are written straight
             into qrfe/qrfi at TRANSP output, so ~0 genuinely means "no power here" -> zero it
-            (Kaitlyn's 5b02314b guard).
+            (the 5b02314b guard).
 
         Note: the totals are read once on entry; `derived` is not recomputed mid-call, so both
         channels scale by the same factor (the new integral is recomputed later by the caller's
@@ -831,7 +831,7 @@ class transp_beat(beat):
         #       with a parabola normalized to Pe/Pi). On the first beat, rescaling output(Pe+Pi) to frozen(0)
         #       would WIPE the gaussian -> so we must NOT rescale the first beat; it becomes the frozen
         #       reference (Pe+Pi) for subsequent beats, where the rescale ratio is ~1. zero_if_small guards
-        #       the genuine 0/0 case. (This is Kaitlyn's 5b02314b fix, now scoped to gaussian_sources only.)
+        #       the genuine 0/0 case. (This is the 5b02314b fix, now scoped to gaussian_sources only.)
         # ------------------------------------------------------------------------------------------------
         heating_type = self.maestro_instance.maestro_namelist['plasma']['heating']['type']
 

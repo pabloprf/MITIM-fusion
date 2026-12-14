@@ -2,7 +2,7 @@
 Stationarity-based selection of the flux-averaging window for nonlinear gyrokinetic runs.
 
 Vendored from N.T. Howard's `cgyro_window.py` (window-selection section, file dated
-2026-09-17, retrieved from engaging /orcd/pool/003/pablorf_shared/nthoward). The code
+2026-09-17). The code
 between the VENDORED markers is kept verbatim so it can be diffed against the original
 when that file evolves; only this header and the trailing helper are MITIM additions.
 

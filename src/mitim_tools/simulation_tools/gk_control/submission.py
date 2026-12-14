@@ -34,7 +34,6 @@ def gk_job_name_suffix(folder, evaluation_number):
     <run> is the PORTALS run folder of <run>/Execution/Evaluation.N/transport_simulation_folder and of the
     simple-relax seeds, <run>/Initialization/initialization_simple_relax/portals_sr_ev_N/transport_simulation_folder;
     MAESTRO names every one "run_portals", so there it is "<maestro folder>_<Beat_n>".
-    (Written by mitim_7 on development_cgyro_job_names.)
     '''
     run = portals_run_folder(folder) or Path(folder)
     tag = f"{run.parents[2].name}_{run.parent.name}" if run.name == "run_portals" else run.name

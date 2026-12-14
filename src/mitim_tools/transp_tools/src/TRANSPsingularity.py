@@ -323,7 +323,7 @@ def runSINGULARITY(
     start_folder = transp_job.folderExecution.split("/")[1]  # e.g. pool001, nobackup1
 
     if start_folder not in ["home", "Users"]:
-        txt_bind = f"--bind /{start_folder} "  # As Jai suggestion to solve problem with nobackup1
+        txt_bind = f"--bind /{start_folder} "  # bind the start folder explicitly (solves a problem seen with a no-backup file system)
     else:
         txt_bind = ""
 
@@ -374,7 +374,7 @@ def runSINGULARITY(
                 f"{transp_job.folderExecution}/results/\n{transp_job.folderExecution}/data/\n{transp_job.folderExecution}/tmp/\ny\ny\n{nparallel}\n{mpis['trmpi']}\n{mpis['toricmpi']}\n{mpis['ptrmpi']}\n0\n0"
             )
 
-        # Direct env (dirty fix until Jai fixes the env app)
+        # Direct env (dirty fix until the env app is fixed)
         file = folderWork / "transp-bashrc"
         inputFiles.append(file)
         ENVcommand = f"""
@@ -616,7 +616,7 @@ def runSINGULARITY_finish(folderWork, runid, tok, job_name):
     start_folder = transp_job.machineSettings["folderWork"].split("/")[1]  # e.g. pool001, nobackup1
 
     if start_folder not in ["home", "Users"]:
-        txt_bind = f"--bind /{start_folder} "  # As Jai suggestion to solve problem with nobackup1
+        txt_bind = f"--bind /{start_folder} "  # bind the start folder explicitly (solves a problem seen with a no-backup file system)
     else:
         txt_bind = ""
 
@@ -679,7 +679,7 @@ def runSINGULARITY_look(folderWork, folderTRANSP, runid, job_name, times_retry_l
     ]  # e.g. pool001, nobackup1
 
     if start_folder not in ["home", "Users"]:
-        txt_bind = f"--bind /{start_folder} "  # As Jai suggestion to solve problem with nobackup1
+        txt_bind = f"--bind /{start_folder} "  # bind the start folder explicitly (solves a problem seen with a no-backup file system)
     else:
         txt_bind = ""
 

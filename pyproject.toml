@@ -125,8 +125,8 @@ mitim_plot_harvest = "mitim_tools.harvest_tools.HARVESTtools:main_plot"   # [fil
 mitim_harvester = "mitim_tools.harvest_tools.HARVESTtools:main_harvester" # push the staged records of (dead) runs [--rebuild]; --from-disk: rebuild those of runs made WITHOUT harvest
 
 # TRANSP
-mitim_trcheck = "mitim_tools.transp_tools.scripts.run_check:main"	        # e.g. mitim_trcheck pablorf
-mitim_trcheck_p = "mitim_tools.transp_tools.scripts.run_check_periodic:main"	# e.g. mitim_trcheck_p pablorf
+mitim_trcheck = "mitim_tools.transp_tools.scripts.run_check:main"	        # e.g. mitim_trcheck <username>
+mitim_trcheck_p = "mitim_tools.transp_tools.scripts.run_check_periodic:main"	# e.g. mitim_trcheck_p <username>
 mitim_trclean = "mitim_tools.transp_tools.scripts.run_clean:main" 		# e.g. mitim_trclean 88664P CMOD --numbers 1,2,3
 mitim_trlook = "mitim_tools.transp_tools.scripts.run_look:main"                 # e.g. mitim_trlook 152895P01 CMOD --nofull --plot --remove
 
