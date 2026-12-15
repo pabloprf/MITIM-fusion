@@ -47,7 +47,7 @@ ATOL    = 1e-10        # absolute floor: values below this are treated as zero
 # ---------------------------------------------------------------------------
 
 # Locate test data — use a NEO regression input from the gacode tree.
-_MITIMROOT = Path(__file__).parent.parent
+_MITIMROOT = Path(__file__).parent.parent.parent
 GACODE_ROOT = os.environ.get("GACODE_ROOT")
 if not GACODE_ROOT:
     sys.exit("ERROR: GACODE_ROOT is not set. Source your gacode_setup script.")

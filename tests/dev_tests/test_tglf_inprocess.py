@@ -41,7 +41,7 @@ RTOL = 1e-4           # relative tolerance for correctness check
 # ---------------------------------------------------------------------------
 
 # Locate test data
-_MITIMROOT = Path(__file__).parent.parent
+_MITIMROOT = Path(__file__).parent.parent.parent
 INPUT_TGLF = _MITIMROOT / "tests" / "data" / "input.tglf"
 SCRATCH     = _MITIMROOT / "tests" / "scratch" / "tglf_inprocess_test"
 
