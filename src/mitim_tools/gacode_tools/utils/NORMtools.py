@@ -73,6 +73,18 @@ def normalizations(
     return Norms, cdf
 
 
+def normalization_at(normalization, keys, rho=None, roa=None):
+    """
+    Values of the radial arrays `keys` of a normalization set at one radius, linearly interpolated
+    on the set's grid at `rho` (rho_N) or, if rho is None, at `roa` (r/a). Also returns the rho used.
+    A flux code runs at the exact radius, so its gyroBohm units must not be taken at the nearest grid point:
+    q_gb ~ ne*Te^2.5 changes by |dln(q_gb)/drho|*h/2 over half a grid cell (tens of % near the edge of coarse grids).
+    """
+    if rho is None:
+        rho = np.interp(roa, normalization["roa"], normalization["rho"])
+    return {key: float(np.interp(rho, normalization["rho"], normalization[key])) for key in keys}, float(rho)
+
+
 def normalizations_tgyro(tgyro, rho, roa):
     """
     Grab normalizations of TGYRO frmo the last iteration

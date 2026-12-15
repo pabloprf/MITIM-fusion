@@ -2,7 +2,7 @@ import os
 import numpy as np
 import matplotlib.pyplot as plt
 from mitim_tools.misc_tools import GRAPHICStools, IOtools, GUItools, FARMINGtools
-from mitim_tools.gacode_tools.utils import GACODErun, GACODEdefaults, GACODEinprocess
+from mitim_tools.gacode_tools.utils import GACODErun, GACODEdefaults, GACODEinprocess, NORMtools
 from mitim_tools.simulation_tools import SIMtools
 from mitim_tools.misc_tools.LOGtools import printMsg as print
 from mitim_tools.misc_tools.style_tools.themes import apply_theme
@@ -1588,29 +1588,18 @@ class NEOoutput(SIMtools.GACODEoutput):
 
         if normalization is not None:
             print("\t- Unnormalizing NEO results using the provided normalization factors")
-            rho_x = normalization["rho"]
-            roa_x = normalization["roa"]
-            q_gb  = normalization["q_gb"]
-            g_gb  = normalization["g_gb"]
-            pi_gb = normalization["pi_gb"]
-            s_gb  = normalization["s_gb"]
-            rho_s = normalization["rho_s"]
-            ne_20 = normalization["ne_20"]       # electron density [1e20/m^3]
-            c_s   = normalization["c_s"]         # ion sound speed [m/s]
-
-            if rho is None:
-                ir = np.argmin(np.abs(roa_x - self.roa))
-            else:
-                ir = np.argmin(np.abs(rho_x - rho))
+            # Interpolated at the radius NEO ran at; ne_20 is the electron density [1e20/m^3], c_s the ion sound speed [m/s]
+            units, _ = NORMtools.normalization_at(normalization, ("q_gb", "g_gb", "pi_gb", "ne_20", "c_s"), rho=rho, roa=self.roa)
+            q_gb, g_gb, pi_gb, ne_20, c_s = (units[k] for k in ("q_gb", "g_gb", "pi_gb", "ne_20", "c_s"))
 
             # ---- Fluxes (already existing) ----
-            self.Qe_unn     = self.Qe     * q_gb[ir]
-            self.Qi_unn     = self.Qi     * q_gb[ir]
-            self.QiAll_unn  = self.QiAll  * q_gb[ir]
-            self.Ge_unn     = self.Ge     * g_gb[ir]
-            self.GiAll_unn  = self.GiAll  * g_gb[ir]
-            self.MiAll_unn  = self.MiAll  * g_gb[ir]
-            self.Mt_unn     = self.Mt     * s_gb[ir]
+            self.Qe_unn     = self.Qe     * q_gb
+            self.Qi_unn     = self.Qi     * q_gb
+            self.QiAll_unn  = self.QiAll  * q_gb
+            self.Ge_unn     = self.Ge     * g_gb
+            self.GiAll_unn  = self.GiAll  * g_gb
+            self.MiAll_unn  = self.MiAll  * pi_gb
+            self.Mt_unn     = self.Mt     * pi_gb
 
             # ---- Bootstrap current ----
             # j_phys [kA/m^2] = j_GB * e * ne(r) * cs(r) * 1e-3, quantity is <j·B>/B_unit.
@@ -1618,8 +1607,8 @@ class NEOoutput(SIMtools.GACODEoutput):
             # a_meters ONLY to undo vth_norm being stored as vth/a [1/s]; cs here is already a
             # physical velocity [m/s] (= NEO's vth_norm*a_meters), so there is no extra a.
             _e   = 1.602e-19                        # elementary charge [C]
-            _ne  = ne_20[ir] * 1e20                 # electron density [m^-3]
-            _cs  = c_s[ir]                          # sound speed [m/s]
+            _ne  = ne_20 * 1e20                     # electron density [m^-3]
+            _cs  = c_s                              # sound speed [m/s]
             _j_factor = _e * _ne * _cs * 1e-3       # [kA/m^2] per GB unit
 
             if hasattr(self, 'jparB'):

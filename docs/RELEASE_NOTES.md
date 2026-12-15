@@ -12,7 +12,11 @@ DESCRIPTION
 
 ### Bug Fixes
 
-*   🐛 **NEW BUG FIX**, description
+*   🐛 **TGLF and NEO results in physical units are evaluated at the simulated radius.** The `*_unn` fluxes, fluctuation
+    levels, NEO bootstrap current and velocities, and the chi/D-V analyses took the gyroBohm units and profiles at the
+    nearest `input.gacode` grid point instead of interpolating, off by up to tens of % near the edge on coarse grids
+    (VITALS calibrations, standalone scans; PORTALS/MAESTRO fluxes were never affected, only the physical-unit TGLF tabs
+    of `mitim_plot_portals --complete`). NEO momentum fluxes in physical units now use pi_gb (was s_gb / g_gb).
 
 ### Changes for developers (internal execution)
 

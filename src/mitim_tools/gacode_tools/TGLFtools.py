@@ -1887,12 +1887,7 @@ class TGLF(SIMtools.mitim_simulation, GACODEinprocess.TGLFInProcess):
                     ][0]
 
                     x = normalization["rho"]
-                    rho_s = (
-                        normalization["rho_s"][
-                            np.argmin(np.abs(x - self.rhos[irho_cont]))
-                        ]
-                        * 100
-                    )
+                    rho_s = np.interp(self.rhos[irho_cont], x, normalization["rho_s"]) * 100
                     a = normalization["rmin"][-1] * 100
                     rhosa = rho_s / a
 
@@ -3684,8 +3679,8 @@ class TGLF(SIMtools.mitim_simulation, GACODEinprocess.TGLFInProcess):
             for irho_cont in range(len(self.rhos)):
                 irho = np.where(self.scans[label]["x"] == self.rhos[irho_cont])[0][0]
 
-                Te_keV = Te_prof[np.argmin(np.abs(rho - self.rhos[irho_cont]))]
-                ne_20 = ne_prof[np.argmin(np.abs(rho - self.rhos[irho_cont]))]
+                Te_keV = np.interp(self.rhos[irho_cont], rho, Te_prof)
+                ne_20 = np.interp(self.rhos[irho_cont], rho, ne_prof)
                 a_m = a
 
                 aLTe_base = x[irho][self.scans[label]["positionBase"]]
@@ -3760,7 +3755,7 @@ class TGLF(SIMtools.mitim_simulation, GACODEinprocess.TGLFInProcess):
                 a_m = self.NormalizationSets["SELECTED"]["rmin"][-1]
                 ni_prof = self.NormalizationSets["SELECTED"]["ne_20"] * fimp
 
-                ni_20 = ni_prof[np.argmin(np.abs(rho - self.rhos[irho_cont]))]
+                ni_20 = np.interp(self.rhos[irho_cont], rho, ni_prof)
 
                 D, V, x_grid, y_grid = PLASMAtools.DVanalysis(
                     x[irho], yV[irho], a_m, ni_20
@@ -5539,40 +5534,29 @@ class TGLFoutput(SIMtools.GACODEoutput):
 
     def unnormalize(self, normalization, rho=None, convolution_fun_fluct=None, factorTot_to_Perp=1.0):
         if normalization is not None:
-            rho_x = normalization["rho"]
-            roa_x = normalization["roa"]
-            q_gb = normalization["q_gb"]
-            g_gb = normalization["g_gb"]
-            pi_gb = normalization["pi_gb"]
-            s_gb = normalization["s_gb"]
-            rho_s = normalization["rho_s"]
             a = normalization["rmin"][-1]
 
             # ------------------------------------
-            # Usage of normalization quantities
+            # Usage of normalization quantities (interpolated at the radius TGLF ran at)
             # ------------------------------------
 
-            if rho is None:
-                ir = np.argmin(np.abs(roa_x - self.roa))
-                rho_eval = rho_x[ir]
-            else:
-                ir = np.argmin(np.abs(rho_x - rho))
-                rho_eval = rho
+            units, rho_eval = NORMtools.normalization_at(normalization, ("q_gb", "g_gb", "pi_gb", "s_gb", "rho_s"), rho=rho, roa=self.roa)
+            q_gb, g_gb, pi_gb, s_gb, rho_s = (units[k] for k in ("q_gb", "g_gb", "pi_gb", "s_gb", "rho_s"))
 
-            self.Qe_unn = self.Qe * q_gb[ir]
-            self.Qi_unn = self.Qi * q_gb[ir]
-            self.Qifast_unn = self.Qifast * q_gb[ir]
-            self.QiAll_unn = self.QiAll * q_gb[ir]
-            self.Ge_unn = self.Ge * g_gb[ir]
-            self.GiAll_unn = self.GiAll * g_gb[ir]
+            self.Qe_unn = self.Qe * q_gb
+            self.Qi_unn = self.Qi * q_gb
+            self.Qifast_unn = self.Qifast * q_gb
+            self.QiAll_unn = self.QiAll * q_gb
+            self.Ge_unn = self.Ge * g_gb
+            self.GiAll_unn = self.GiAll * g_gb
 
-            self.Mt_unn = self.Mt * pi_gb[ir]
-            self.Se_unn = self.Se * s_gb[ir]
+            self.Mt_unn = self.Mt * pi_gb
+            self.Se_unn = self.Se * s_gb
 
             self.AmplitudeSpectrum_Te_level = GACODErun.obtainFluctuationLevel(
                 self.ky,
                 self.AmplitudeSpectrum_Te,
-                rho_s[ir],
+                rho_s,
                 a,
                 convolution_fun_fluct=convolution_fun_fluct,
                 rho_eval=rho_eval,
@@ -5581,7 +5565,7 @@ class TGLFoutput(SIMtools.GACODEoutput):
             self.AmplitudeSpectrum_ne_level = GACODErun.obtainFluctuationLevel(
                 self.ky,
                 self.AmplitudeSpectrum_ne,
-                rho_s[ir],
+                rho_s,
                 a,
                 convolution_fun_fluct=convolution_fun_fluct,
                 rho_eval=rho_eval,
@@ -5590,7 +5574,7 @@ class TGLFoutput(SIMtools.GACODEoutput):
             self.neTeSpectrum_level = GACODErun.obtainNTphase(
                 self.ky,
                 self.neTeSpectrum[0, :],
-                rho_s[ir],
+                rho_s,
                 a,
                 convolution_fun_fluct=convolution_fun_fluct,
                 rho_eval=rho_eval,
