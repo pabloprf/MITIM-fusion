@@ -75,13 +75,49 @@ fi
 # GACODE's pre-built .mod files, which gfortran refuses from another version
 # ("Cannot read module file ... created by a different version of GNU
 # Fortran").  So unless NEO_FC is given, take the compiler from the FC line of
-# GACODE's platform make.inc (e.g. mpif90-mpich-gcc15 for OSX_SONOMA) before
+# GACODE's platform make.inc (e.g. mpif90-mpich-gcc15 for OSX_SONOMA, or
+# FC = ${MF90} ... with MF90 = mpif90 for the PIXI/CONDA platforms) before
 # falling back to whatever mpifort / mpif90 is first on PATH.
-GACODE_FC=""
+
 MAKE_INC="${GACODE_ROOT}/platform/build/make.inc.${GACODE_PLATFORM:-}"
-if [[ -n "${GACODE_PLATFORM:-}" && -f "${MAKE_INC}" ]]; then
-    GACODE_FC="$(sed -n 's/^[[:space:]]*FC[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1/p' "${MAKE_INC}" | head -1)"
-fi
+
+# mk_value NAME: the value of make variable NAME in ${MAKE_INC} (its first
+# "NAME =", "NAME :=" or "NAME ?=" line), with references to other variables
+# (${X}, $(X), and the $\{X\} some platform files use) expanded from the same
+# file, then from the environment.  Empty if the file or the variable is absent.
+_MK_RE='\$[{(]([A-Za-z_][A-Za-z0-9_]*)[})]'
+mk_value() {
+    local name="$1" depth="${2:-0}" val
+    [[ -n "${GACODE_PLATFORM:-}" && -f "${MAKE_INC}" ]] || return 0
+    # (sed, not bash substitutions, to unescape $\{X\} and drop a trailing
+    #  line-continuation backslash: bash 3.2, macOS's /bin/bash, differs there)
+    val="$(sed -n "s/^[[:space:]]*${name}[[:space:]]*[:?]\{0,1\}=[[:space:]]*\(.*\)\$/\1/p" \
+           "${MAKE_INC}" | head -1 \
+           | sed -e 's/\\\([{}]\)/\1/g' -e 's/[[:space:]]*\\$//')"
+    mk_expand "${val}" "${depth}"
+}
+mk_expand() {
+    local val="$1" depth="$2" ref rep n=0
+    while [[ "${val}" =~ ${_MK_RE} ]] && (( n < 20 )); do
+        n=$((n + 1))
+        ref="${BASH_REMATCH[1]}"
+        rep=""
+        if (( depth < 5 )); then
+            rep="$(mk_value "${ref}" $((depth + 1)))"
+        fi
+        if [[ -z "${rep}" ]]; then
+            rep="${!ref:-}"
+        fi
+        val="${val//"${BASH_REMATCH[0]}"/${rep}}"
+    done
+    # trim surrounding whitespace
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    printf '%s' "${val}"
+}
+
+GACODE_FC="$(mk_value FC)"
+GACODE_FC="${GACODE_FC%%[[:space:]]*}"    # the compiler: first word of FC
 if [[ -n "${NEO_FC:-}" ]]; then
     FC="${NEO_FC}"
 elif [[ -n "${GACODE_FC}" ]] && command -v "${GACODE_FC}" &>/dev/null; then
@@ -94,6 +130,38 @@ else
     echo "ERROR: no MPI Fortran wrapper found (mpifort / mpif90)."
     echo "       In a pixi env, ensure openmpi-mpifort is installed."
     exit 1
+fi
+
+# --- Fortran flags -------------------------------------------------------------
+# REAL must be 8 bytes (== c_double), as in the GACODE build.  The flag is
+# compiler-specific, so take it from the platform's FMATH (-fdefault-real-8
+# -fdefault-double-8 for gfortran, -real-size 64 for Intel, -s real64 for
+# Cray, -r8 for NVHPC); NEO_FMATH overrides it, and without a make.inc the
+# gfortran flags are used.  -I options in FMATH (FFTW / MKL include paths from
+# site environment variables, which become a bare -I when the variable is not
+# set) are dropped: neo_c_api.f90 needs only GACODE's module directory.  The gfortran-only flags are added only for gfortran
+# (-fallow-argument-mismatch only from gfortran 10, which introduced it).
+if [[ -n "${NEO_FMATH:-}" ]]; then
+    FMATH_STR="${NEO_FMATH}"
+else
+    FMATH_STR="$(mk_value FMATH)"
+    [[ -n "${FMATH_STR}" ]] || FMATH_STR="-fdefault-real-8 -fdefault-double-8"
+fi
+FMATH_FLAGS=()
+for flag in ${FMATH_STR}; do
+    case "${flag}" in
+        -I*) ;;
+        *)   FMATH_FLAGS+=("${flag}") ;;
+    esac
+done
+
+GNU_FLAGS=()
+if "${FC}" --version 2>/dev/null | head -1 | grep -q "GNU Fortran"; then
+    GNU_FLAGS+=(-fall-intrinsics)
+    GFC_MAJOR="$("${FC}" -dumpversion 2>/dev/null | cut -d. -f1)"
+    if [[ "${GFC_MAJOR}" =~ ^[0-9]+$ ]] && (( GFC_MAJOR >= 10 )); then
+        GNU_FLAGS+=(-fallow-argument-mismatch)
+    fi
 fi
 
 # --- detect library prefix ---------------------------------------------------
@@ -110,24 +178,25 @@ BUILD_DIR="${SCRIPT_DIR}/neo_build"
 mkdir -p "${BUILD_DIR}"
 
 echo "Building libneo_serial.so"
+echo "  PLATFORM   : ${GACODE_PLATFORM:-<unset>}"
 echo "  FC         : $FC"
+echo "  FFLAGS     : -O2 -fPIC ${FMATH_FLAGS[*]} ${GNU_FLAGS[*]:-}"
 echo "  NEO_SRC    : $NEO_SRC  (pre-built .o files)"
 echo "  OUTPUT     : ${BUILD_DIR}/libneo_serial.so"
 
 # ---------------------------------------------------------------------------
 # Compile neo_c_api.f90  (only this file needs compiling)
-# Flags must match the GACODE build: -fdefault-real-8 makes REAL == c_double.
-# -I${GACODE_MOD} provides pre-built .mod files (neo_interface.mod etc.)
+# -I${GACODE_MOD} provides pre-built .mod files (neo_interface.mod etc.).
+# Compiled from inside BUILD_DIR, so its own .mod lands there with every
+# compiler (gfortran's -J is not portable).
 # ---------------------------------------------------------------------------
 echo "  Compiling neo_c_api.f90 ..."
-"$FC" -O2 -fPIC \
-    -fdefault-real-8 -fdefault-double-8 \
-    -fallow-argument-mismatch \
-    -fall-intrinsics \
+( cd "${BUILD_DIR}" && "$FC" -O2 -fPIC \
+    "${FMATH_FLAGS[@]}" \
+    ${GNU_FLAGS[@]+"${GNU_FLAGS[@]}"} \
     -I"${GACODE_MOD}" \
-    -J"${BUILD_DIR}" \
     -c "${SCRIPT_DIR}/neo_c_api.f90" \
-    -o "${BUILD_DIR}/neo_c_api.o"
+    -o "${BUILD_DIR}/neo_c_api.o" )
 
 # ---------------------------------------------------------------------------
 # Collect the pre-built NEO object files
