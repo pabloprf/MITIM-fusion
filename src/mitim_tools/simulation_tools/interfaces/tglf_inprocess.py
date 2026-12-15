@@ -225,6 +225,26 @@ def _setup_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(_double11),
         ctypes.POINTER(_double11),
     ]
+
+    # Optional: libraries built before c_tglf_get_spectrum existed lack it;
+    # _collect_spectrum then returns no spectrum.
+    try:
+        fn = lib.c_tglf_get_spectrum
+    except AttributeError:
+        lib._has_spectrum = False
+    else:
+        fn.restype = None
+        fn.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            np.ctypeslib.ndpointer(dtype=np.float64, flags="F_CONTIGUOUS"),
+            np.ctypeslib.ndpointer(dtype=np.float64, flags="F_CONTIGUOUS"),
+            np.ctypeslib.ndpointer(dtype=np.float64, flags="F_CONTIGUOUS"),
+        ]
+        lib._has_spectrum = True
     return lib
 
 
@@ -435,6 +455,55 @@ def _collect_outputs(lib: ctypes.CDLL, double11: type) -> dict:
         "ion_eflux_low":  list(ion_eflux_low[:ni]),
         "ion_mflux":      list(ion_mflux[:ni]),
         "ion_expwd":      list(ion_expwd[:ni]),
+        **_collect_spectrum(lib),
+    }
+
+
+# Array sizes of tglf_max_dimensions (nkym, nsm, maxmodes); must match the
+# Fortran declarations in tglf_c_api.f90 / tglf_modules.f90
+_NKYM, _NSM_SPEC, _MAXMODES = 512, 12, 16
+
+
+def _collect_spectrum(lib: ctypes.CDLL) -> dict:
+    """
+    Read the ky spectrum of the last run via c_tglf_get_spectrum.
+
+    Returns {} if the library predates c_tglf_get_spectrum or TGLF produced
+    no spectrum; otherwise::
+
+        "ky":               (nky,)
+        "eigenvalues":      (2, nmodes, nky)        growth rate, frequency
+        "sum_flux_spectrum":(5, nspec, nfields, nky)
+                            dky-weighted, mode-summed fluxes, the content of
+                            out.tglf.sum_flux_spectrum (quantity, species,
+                            field slot 1 phi / 2 A_par / 3 B_par, ky)
+        "nfields":          field slots (1-3), as in that file
+        "fields":           MITIM field names present: "phi", "a_par"
+                            (slot 2), "a_per" (B_par, slot 3)
+    """
+    if not getattr(lib, "_has_spectrum", False):
+        return {}
+    nky, nmodes = ctypes.c_int(0), ctypes.c_int(0)
+    nfields, nspec = ctypes.c_int(0), ctypes.c_int(0)
+    mask = ctypes.c_int(0)
+    ky   = np.zeros(_NKYM, dtype=np.float64, order="F")
+    eig  = np.zeros((2, _MAXMODES, _NKYM), dtype=np.float64, order="F")
+    flux = np.zeros((5, _NSM_SPEC, 3, _NKYM), dtype=np.float64, order="F")
+    lib.c_tglf_get_spectrum(
+        ctypes.byref(nky), ctypes.byref(nmodes),
+        ctypes.byref(nfields), ctypes.byref(mask), ctypes.byref(nspec),
+        ky, eig, flux,
+    )
+    nk, nm, nf, ns = nky.value, nmodes.value, nfields.value, nspec.value
+    if nk <= 0:
+        return {}
+    return {
+        "ky":                ky[:nk].copy(),
+        "eigenvalues":       eig[:, :nm, :nk].copy(),
+        "sum_flux_spectrum": flux[:, :ns, :nf, :nk].copy(),
+        "nfields":           nf,
+        "fields":            ["phi"] + (["a_par"] if mask.value & 2 else [])
+                                     + (["a_per"] if mask.value & 4 else []),
     }
 
 

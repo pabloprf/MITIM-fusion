@@ -4790,10 +4790,19 @@ class TGLFoutput(SIMtools.GACODEoutput):
         """
         Create a TGLFoutput from in-process ctypes results — no file I/O.
 
-        Replicates the ``require_all_files=False`` path of ``TGLFoutput.read()``:
-        all flux quantities are populated from *outputs*; spectral arrays are
-        set to dummy zeros so that ``postprocess()`` and ``unnormalize()`` can
-        run without error.  Spectral/growth-rate metrics will be zero/NaN.
+        All flux quantities are populated from *outputs*.  If *outputs* holds
+        the ky spectrum (``ky``, ``eigenvalues``, ``sum_flux_spectrum``,
+        ``fields``: libraries with ``c_tglf_get_spectrum``), ``ky``,
+        ``Eigenvalues`` and ``SumFluxSpectrum`` (and so ``g``, ``f``, the
+        ``SumFlux_*`` spectra and the growth-rate metrics) are TGLF's, as read
+        from ``out.tglf.ky_spectrum``, ``out.tglf.eigenvalue_spectrum`` and
+        ``out.tglf.sum_flux_spectrum`` with ``require_all_files=True``; the
+        other spectra (amplitudes, cross phases, fields, QL weights,
+        intensities, model widths) are zeros of the same shapes.  Otherwise
+        this replicates the ``require_all_files=False`` path of
+        ``TGLFoutput.read()``: spectral arrays are set to dummy zeros so that
+        ``postprocess()`` and ``unnormalize()`` can run without error, and
+        spectral/growth-rate metrics will be zero/NaN.
 
         Parameters
         ----------
@@ -4804,7 +4813,7 @@ class TGLFoutput(SIMtools.GACODEoutput):
             Output dict from ``TGLFInProcess.run_from_dict()`` — keys:
             ``ns``, ``elec_pflux``, ``elec_eflux``, ``elec_mflux``,
             ``elec_expwd``, ``ion_pflux``, ``ion_eflux``, ``ion_mflux``,
-            ``ion_expwd``.
+            ``ion_expwd``; optionally the spectrum keys above.
         """
         obj = cls.__new__(cls)
         SIMtools.GACODEoutput.__init__(obj)   # sets obj.inputFile = None
@@ -4856,6 +4865,37 @@ class TGLFoutput(SIMtools.GACODEoutput):
         obj.MiAll = obj.MiAll * signMt
         obj.Mt   = obj.Me + float(obj.MiAll.sum())
         obj.Si   = float(obj.SiAll.sum())
+
+        # --- ky spectrum, when the library provides it (c_tglf_get_spectrum) ---
+        # ky, Eigenvalues and SumFluxSpectrum are TGLF's; the other spectra
+        # are not returned in-process and are zeros of the right shape.
+        # (_compute_derived needs inputclass for the sign of the momentum flux)
+        if outputs.get("ky") is not None and inputclass is not None:
+            sf = np.asarray(outputs["sum_flux_spectrum"])  # [quantity, species, field slot, ky]
+            fields = list(outputs["fields"])
+            # Keep only the slots of the fields present (slot 1 A_par, 2 B_par),
+            # the layout _compute_derived expects (phi, then a_par, then a_per)
+            slots = [0] + ([1] if "a_par" in fields else []) + ([2] if "a_per" in fields else [])
+            obj.ky          = np.asarray(outputs["ky"])
+            obj.num_ky      = obj.ky.shape[0]
+            obj.Eigenvalues = np.asarray(outputs["eigenvalues"])  # [g/f, mode, ky]
+            obj.num_nmodes  = obj.Eigenvalues.shape[1]
+            obj.num_species = sf.shape[1]
+            obj.fields      = fields
+            obj.num_fields  = len(fields)
+            obj.SumFluxSpectrum = sf[:, :, slots, :]
+            nk, nm, nsp = obj.num_ky, obj.num_nmodes, obj.num_species
+            obj.tglf_model = {"width": np.zeros((nk,)), "spectral_shift": np.zeros((nk,)), "ave_p0": np.zeros((nk,))}
+            obj.AmplitudeSpectrum = np.zeros((2, nsp, nk))
+            obj.nTSpectrum        = np.zeros((nsp, nm, nk))
+            obj.FieldSpectrum     = np.zeros((4, nm, nk))
+            obj.QLFluxSpectrum    = np.zeros((5, nsp, 3, nm, nk))
+            obj.IntensitySpectrum = np.zeros((4, nsp, nm, nk))
+            obj._compute_derived()
+            obj.postprocess()
+            print(f"\t- [in-process] rho={obj.roa:.4f}  "
+                  f"Qe={obj.Qe:.4f}  Qi={obj.Qi:.4f}  Ge={obj.Ge:.4f}  ({nk} ky)")
+            return obj
 
         # --- Spectral placeholders (mirrors require_all_files=False block) ---
         obj.ky         = np.zeros((1,))

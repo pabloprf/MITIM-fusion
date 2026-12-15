@@ -112,4 +112,113 @@ contains
 
   end subroutine c_tglf_get_outputs
 
+  ! -------------------------------------------------------------------------
+  ! c_tglf_get_spectrum
+  !   Copy the ky spectrum of the last c_tglf_run into C-accessible arrays:
+  !
+  !   nky_out, nmodes_out    number of ky values and of modes
+  !   nfields_out            field slots in sum_flux (1 phi, 2 +A_par,
+  !                          3 +B_par), as in out.tglf.sum_flux_spectrum
+  !   fields_mask_out        1 (phi) + 2 if A_par (use_bper) + 4 if B_par (use_bpar)
+  !   nspec_out              species in sum_flux (ns - ns0 + 1)
+  !   ky(i)                  ky_spectrum, i = 1..nky
+  !   eigenvalue(k,n,i)      k = 1 growth rate, 2 frequency; mode n, ky i
+  !                          (eigenvalue_spectrum_out, as out.tglf.eigenvalue_spectrum)
+  !   sum_flux(q,is,j,i)     q = particle flux, energy flux, toroidal stress,
+  !                          parallel stress, exchange; species is (1 = ns0),
+  !                          field j, ky i: the dky-weighted, mode-summed flux,
+  !                          computed exactly as write_tglf_sum_flux_spectrum
+  !                          (tglf_inout.f90) computes out.tglf.sum_flux_spectrum,
+  !                          so the sum over i is the total flux
+  !
+  !   Only the leading (nky, nmodes, nspec, nfields) part of each array is
+  !   set; the rest is zero.  nky_out = 0 if no TGLF_TM spectrum exists
+  !   (e.g. the neural-network path), as the file writer then reports.
+  ! -------------------------------------------------------------------------
+  subroutine c_tglf_get_spectrum(            &
+       nky_out, nmodes_out, nfields_out,     &
+       fields_mask_out, nspec_out,           &
+       ky, eigenvalue, sum_flux              &
+       ) bind(C, name="c_tglf_get_spectrum")
+
+    use tglf_dimensions, only: nkym, nsm, maxmodes, ns0, ns, nky
+    use tglf_global,     only: new_start, use_bper_in, use_bpar_in,   &
+                               nmodes_in, kygrid_model_in,            &
+                               flux_spectrum_out, eigenvalue_spectrum_out
+    use tglf_kyspectrum, only: ky_spectrum, dky_spectrum
+
+    integer(c_int), intent(out) :: nky_out, nmodes_out, nfields_out, nspec_out
+    integer(c_int), intent(out) :: fields_mask_out
+    real(c_double), intent(out) :: ky(nkym)
+    real(c_double), intent(out) :: eigenvalue(2, maxmodes, nkym)
+    real(c_double), intent(out) :: sum_flux(5, nsm, 3, nkym)
+
+    integer :: i, j, is, imax, jmax, q
+    real :: dky, dky0, dky1, ky0, ky1
+    real :: f0(5), f1(5)
+
+    ky         = 0.0
+    eigenvalue = 0.0
+    sum_flux   = 0.0
+    nky_out     = 0
+    nmodes_out  = 0
+    nfields_out = 0
+    nspec_out   = 0
+    fields_mask_out = 0
+    if (new_start) return
+
+    jmax = 1
+    if (use_bper_in) jmax = 2
+    if (use_bpar_in) jmax = 3
+
+    nky_out     = nky
+    nmodes_out  = nmodes_in
+    nfields_out = jmax
+    nspec_out   = ns - ns0 + 1
+    fields_mask_out = 1
+    if (use_bper_in) fields_mask_out = fields_mask_out + 2
+    if (use_bpar_in) fields_mask_out = fields_mask_out + 4
+
+    do i = 1, nky
+      ky(i) = ky_spectrum(i)
+      do imax = 1, nmodes_in
+        eigenvalue(1, imax, i) = eigenvalue_spectrum_out(1, i, imax)
+        eigenvalue(2, imax, i) = eigenvalue_spectrum_out(2, i, imax)
+      end do
+    end do
+
+    ! Same loop and weights as write_tglf_sum_flux_spectrum
+    do is = ns0, ns
+      do j = 1, jmax
+        f0   = 0.0
+        dky0 = 0.0
+        ky0  = 0.0
+        dky1 = 0.0
+        do i = 1, nky
+          ky1 = ky_spectrum(i)
+          dky = dky_spectrum(i)
+          if (i == 1) then
+            dky1 = ky1
+          else if (kygrid_model_in /= 0) then
+            dky  = log(ky1/ky0)/(ky1 - ky0)
+            dky1 = ky1*(1.0 - ky0*dky)
+            dky0 = ky0*(ky1*dky - 1.0)
+          end if
+          f1 = 0.0
+          do imax = 1, nmodes_in
+            do q = 1, 5
+              f1(q) = f1(q) + flux_spectrum_out(q, is, j, i, imax)
+            end do
+          end do
+          do q = 1, 5
+            sum_flux(q, is - ns0 + 1, j, i) = dky0*f0(q) + dky1*f1(q)
+          end do
+          f0  = f1
+          ky0 = ky1
+        end do
+      end do
+    end do
+
+  end subroutine c_tglf_get_spectrum
+
 end module tglf_c_api
