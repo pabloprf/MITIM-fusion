@@ -3707,7 +3707,7 @@ class TGLF(SIMtools.mitim_simulation, GACODEinprocess.TGLFInProcess):
         # Impurity D and V
         # ------------------------------------------
         elif analysisType == "Z":
-            if ("ApplyCorrections" not in kwargs_TGLFrun) or (kwargs_TGLFrun["ApplyCorrections"]):
+            if kwargs_TGLFrun.get("ApplyCorrections", False):
                 print("\t- Forcing ApplyCorrections=False because otherwise the species ordering TGLF file might be messed up",typeMsg="w",)
                 kwargs_TGLFrun["ApplyCorrections"] = False
 
@@ -4185,6 +4185,7 @@ class TGLFinput(SIMtools.GACODEinput):
             code = 'TGLF',
             n_species = 'NS'
         )
+        self.removed_species = []
 
     def process(self, input_dict):
 
@@ -4293,6 +4294,25 @@ class TGLFinput(SIMtools.GACODEinput):
 
         return np.abs(mrat - 1.5) < 0.01
 
+    def apply_corrections(self):
+        '''
+        Remove species with too low density and fast species (whole rows, NS reduced).
+        The removed charge is NOT put back here: unless ensureQuasineutrality() follows,
+        the plasma TGLF sees is not quasineutral, and the warning reports by how much.
+        '''
+        self.removed_species = []
+        self.removeLowDensitySpecie()
+        self.remove_fast()
+
+        if len(self.removed_species) > 0:
+            print("\t- Species removed from the TGLF input (ApplyCorrections=True):", typeMsg="w")
+            for sp in self.removed_species:
+                print(f"\t\t* ZS={sp['ZS']:.1f}, MASS={sp['MASS']:.3f}, n/ne={sp['AS']:.2e}, T/Te={sp['TAUS']:.2f} ({sp['reason']})", typeMsg="w")
+            # Electrons are species 1 (ZS=-1, AS=1), so both sums are zero for a quasineutral plasma
+            err_n = self.calcualteQuasineutralityError()
+            err_dn = sum(self.species[i]["ZS"] * self.species[i]["AS"] * self.species[i]["RLNS"] for i in self.species)
+            print(f"\t\t* Quasineutrality error left: sum(Z*n/ne) = {err_n:.2e}, sum(Z*n/ne*a/Ln) = {err_dn:.2e} (before any Quasineutral=True correction, which fixes the density only)", typeMsg="w")
+
     def remove_fast(self):
         self.processSpecies()
         i = 1
@@ -4329,6 +4349,7 @@ class TGLFinput(SIMtools.GACODEinput):
                 species_new[ikey - 1] = self.species[ikey]
                 ions_info_new[ikey - 1] = self.ions_info[ikey]
         print(f"\t\t\t* Species {indexSpecie} removed{reason}", typeMsg="w")
+        self.removed_species.append({**self.species[indexSpecie], "reason": reason.strip()})
         self.species = species_new
         self.ions_info = ions_info_new
 

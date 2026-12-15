@@ -508,7 +508,7 @@ class gyrokinetic_model:
             launchSlurm=ctx.run_kwargs.get("launchSlurm", True),
             allocation=ctx.run_kwargs.get("allocation"),
             additional_files_to_send=ctx.run_kwargs.get("additional_files_to_send"),
-            ApplyCorrections=ctx.run_kwargs.get("ApplyCorrections", True),
+            ApplyCorrections=ctx.run_kwargs.get("ApplyCorrections", False),
             Quasineutral=ctx.run_kwargs.get("Quasineutral", False),
             announce=False,
         )

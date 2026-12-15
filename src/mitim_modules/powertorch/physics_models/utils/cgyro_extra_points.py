@@ -122,7 +122,7 @@ class ExtraPointHarvester:
                             multipliers=self._at_radius(self.run_kwargs.get("multipliers", {}), k),
                             code_settings=self.run_kwargs.get("code_settings"),
                             allocation=self.run_kwargs.get("allocation"),
-                            ApplyCorrections=self.run_kwargs.get("ApplyCorrections", True),
+                            ApplyCorrections=self.run_kwargs.get("ApplyCorrections", False),
                             Quasineutral=self.run_kwargs.get("Quasineutral", False),
                             cold_start=True, forceIfcold_start=True, launchSlurm=False)
             input_cgyro = local_dir / "base_cgyro" / f"input.cgyro_{rho:.4f}"

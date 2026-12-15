@@ -20,7 +20,10 @@ DESCRIPTION
 
 ### Back-compatibility considerations and defaults
 
-*   🔮 **NEW CONSIDERATION**, description
+*   🔮 **Standalone TGLF keeps every species by default.** `ApplyCorrections` now defaults to `False` (as PORTALS and
+    MAESTRO already passed), so fast and low-density ions are no longer removed silently, which also left the plasma
+    non-quasineutral. `ApplyCorrections=True` restores the removal, with a warning listing each removed species and the
+    quasineutrality error left. PORTALS and MAESTRO results are unchanged.
 
 ---
 

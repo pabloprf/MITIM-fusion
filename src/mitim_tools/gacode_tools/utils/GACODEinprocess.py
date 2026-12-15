@@ -532,9 +532,8 @@ class TGLFInProcess(_GACODEInProcessMixin):
         # PORTALS' transport_tglf passes ApplyCorrections=False — without
         # this gate the in-process path would silently strip species the
         # subprocess path keeps and produce different fluxes.
-        if code_settings is not None and kwargs_control.get("ApplyCorrections", True):
-            input_sim_rho.removeLowDensitySpecie()
-            input_sim_rho.remove_fast()
+        if code_settings is not None and kwargs_control.get("ApplyCorrections", False):
+            input_sim_rho.apply_corrections()
         if kwargs_control.get("Quasineutral", False):
             input_sim_rho.ensureQuasineutrality()
         input_sim_rho.anticipate_problems()

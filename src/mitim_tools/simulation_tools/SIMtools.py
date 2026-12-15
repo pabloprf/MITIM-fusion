@@ -761,7 +761,7 @@ class mitim_simulation:
         extraOptions={},
         multipliers={},
         minimum_delta_abs={},
-        ApplyCorrections=True,  # Removing ions with too low density and that are fast species
+        ApplyCorrections=False,  # If True, remove ions with too low density and fast species (TGLF only; off by default, as in PORTALS/MAESTRO)
         Quasineutral=False,  # Ensures quasineutrality. By default is False because I may want to run the file directly
         launchSlurm=True,
         cold_start=False,
@@ -1763,7 +1763,7 @@ class mitim_simulation:
         extraOptions=None,
         multipliers=None,
         minimum_delta_abs=None,
-        ApplyCorrections=True,
+        ApplyCorrections=False,
         Quasineutral=False,
         launchSlurm=True,
         extra_name="exe",
@@ -1877,7 +1877,7 @@ class mitim_simulation:
         launchSlurm=True,
         allocation=None,
         additional_files_to_send=None,
-        ApplyCorrections=True,
+        ApplyCorrections=False,
         Quasineutral=False,
         announce=False,
     ):
@@ -2319,7 +2319,7 @@ def change_and_write_code(
     extraOptions={},
     multipliers={},
     minimum_delta_abs={},
-    ApplyCorrections=True,
+    ApplyCorrections=False,
     Quasineutral=False,
     addControlFunction=None,
     controls_file='input.tglf.controls',
@@ -2327,7 +2327,7 @@ def change_and_write_code(
 ):
     """
     Received inputs classes and gives text.
-    ApplyCorrections refer to removing ions with too low density and that are fast species
+    ApplyCorrections (off by default) removes ions with too low density and fast species (TGLF only)
     """
 
     inputs = copy.deepcopy(inputs0)
@@ -2357,8 +2357,7 @@ def change_and_write_code(
             # Apply corrections
             if ApplyCorrections:
                 print("\t- Applying corrections")
-                input_sim_rho.removeLowDensitySpecie()
-                input_sim_rho.remove_fast()
+                input_sim_rho.apply_corrections()
 
             # Ensure that plasma to run is quasineutral
             if Quasineutral:
@@ -2761,6 +2760,13 @@ class GACODEinput:
 
     def anticipate_problems(self):
         pass
+
+    def apply_corrections(self):
+        pass
+
+    def ensureQuasineutrality(self):
+        # Only TGLFinput implements it; other codes remove no species, so they keep the input.gacode charge balance
+        print(f"\t- Quasineutral=True has no effect for {self.code}: species are written as given by input.gacode", typeMsg="w")
 
     def remove_fast(self):
         pass

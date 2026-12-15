@@ -15,8 +15,8 @@ Key teaching points:
            Gamma_Z/n_Z = -D * (grad n_Z)/n_Z + V
        storing D (m^2/s), V (m/s) and the V/D ratio per radius — the
        steady-state zero-flux impurity peaking is exp(integral of V/D).
-    3. ApplyCorrections is forced off internally so the species ordering of
-       the input.tglf (with the appended trace) is preserved.
+    3. ApplyCorrections stays off (the default; it is forced off if passed) so
+       the species ordering of the input.tglf (with the appended trace) is preserved.
     4. plotAnalysis(analysisType='Z') shows the flux response and the derived
        D, V and V/D at each radius.
 """

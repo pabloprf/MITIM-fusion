@@ -81,9 +81,9 @@ PORTALS beats to `SAT2astra`):
    (growth rates only a few %). A standalone PORTALS run defaults to
    `transport.profiles_postprocessing_fun: null` (none); a per-model
    `transport.options.tglf.profiles_postprocessing_fun` replaces the global one.
-4. **`ApplyCorrections=False`**: PORTALS passes it; standalone `run()` defaults
-   to `True`, which deletes species with AS<1e-8 and every ion TGLF counts as
-   fast (TAUS >= 2x TAUS_2).
+4. **`ApplyCorrections=False`**: the default of standalone `run()`, and what PORTALS
+   passes. `True` deletes species with AS<1e-8 and every ion TGLF counts as
+   fast (TAUS >= 2x TAUS_2), leaving the removed charge unbalanced unless `Quasineutral=True`.
 5. **The scan trick**: with `use_scan_trick_for_stds` (default 0.02) the stored
    PORTALS flux is the `nanmean` (std `nanstd`) over the base point and each
    gradient input of the predicted channels (plus TAUS_2, XNUE, BETAE) at
