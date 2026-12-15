@@ -1527,12 +1527,19 @@ class NEOoutput(SIMtools.GACODEoutput):
         Q_gv  = _arr("efluxtot_gv")  / egb
         M_gv  = _arr("mflux_gv")     / mgb
 
-        # ---- Tgyro = DKE + GV (electron-frame Q already; on disk NEO also
-        #      subtracts ω_rot · Π for energy, but for the normal use case
-        #      of this in-process path Π is small enough that omitting that
-        #      correction is harmless — same as what neo_inprocess does).
+        # ---- Tgyro = DKE + GV, with the energy flux in the rotating frame:
+        #      TRANSP_write (neo_transport.f90) writes
+        #      eflux_tgyro = (eflux + eflux_gv - omega_rot*(mflux + mflux_gv))/egb,
+        #      undoing the omega_rot*mflux that NEO adds to each eflux.  For the
+        #      local profile model (PROFILE_MODEL=1, what to_neo() gives),
+        #      neo_make_profiles sets omega_rot = OMEGA_ROT unchanged.  The
+        #      other profile model renormalizes it, so it is left out there.
+        omega_rot = 0.0
+        if inputclass is not None and int(plasma.get("PROFILE_MODEL",
+                inputclass.controls.get("PROFILE_MODEL", 1))) == 1:
+            omega_rot = float(plasma.get("OMEGA_ROT", 0.0))
         G_tg = G_dke + G_gv
-        Q_tg = Q_dke + Q_gv
+        Q_tg = Q_dke + Q_gv - omega_rot * (M_dke + M_gv) * mgb / egb
         M_tg = M_dke + M_gv
 
         def _split(arr):

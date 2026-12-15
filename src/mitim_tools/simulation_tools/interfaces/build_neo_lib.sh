@@ -70,8 +70,22 @@ fi
 # the gacode shared libs (expro_comm.o) actually call mpi_bcast / mpi_comm_*
 # at link time.  We force the MPI wrapper unless the user explicitly opts
 # out via NEO_FC=...
+#
+# The wrapper must be the compiler GACODE was built with: neo_c_api.f90 reads
+# GACODE's pre-built .mod files, which gfortran refuses from another version
+# ("Cannot read module file ... created by a different version of GNU
+# Fortran").  So unless NEO_FC is given, take the compiler from the FC line of
+# GACODE's platform make.inc (e.g. mpif90-mpich-gcc15 for OSX_SONOMA) before
+# falling back to whatever mpifort / mpif90 is first on PATH.
+GACODE_FC=""
+MAKE_INC="${GACODE_ROOT}/platform/build/make.inc.${GACODE_PLATFORM:-}"
+if [[ -n "${GACODE_PLATFORM:-}" && -f "${MAKE_INC}" ]]; then
+    GACODE_FC="$(sed -n 's/^[[:space:]]*FC[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1/p' "${MAKE_INC}" | head -1)"
+fi
 if [[ -n "${NEO_FC:-}" ]]; then
     FC="${NEO_FC}"
+elif [[ -n "${GACODE_FC}" ]] && command -v "${GACODE_FC}" &>/dev/null; then
+    FC="${GACODE_FC}"
 elif command -v mpifort &>/dev/null; then
     FC=mpifort
 elif command -v mpif90 &>/dev/null; then
