@@ -8,6 +8,9 @@ DESCRIPTION
     `Outputs/optimization_data_backup_<YYYYmmdd-HHMMSS>.csv` before it can be overwritten (cold start), cleaned
     (`_validate`) or rewritten, so a file truncated by a job killed mid-write can be restored.
     `evaluation_options.backup_tabular: false` turns it off.
+*   📐 **Gradient metric ξ between two plasma states.** `state.gradient_metric(reference)` returns the local gradient
+    metric ξ (0 = same a/LTe, a/LTi, a/Lne as the reference, 1 = saturated) of the PORTALS-TGLF validation, e.g. to score
+    a PORTALS-TGLF solution against PORTALS-CGYRO. Channels, r/a radii and σ are arguments.
 
 
 ### Bug Fixes

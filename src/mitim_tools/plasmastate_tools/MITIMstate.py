@@ -1264,6 +1264,42 @@ class mitim_state:
             self.derived["mbg_main"] = self.profiles["mass"][self.Mion]
             self.derived["fmain"] = self.derived["fi_vol"][self.Mion]
 
+    def gradient_metric(self, reference, channels=["te", "ti", "ne"], roa=[0.35, 0.55, 0.75, 0.875, 0.9], sigma=0.18):
+        """
+        Local gradient metric xi of this state against a reference state (e.g. TGLF against CGYRO), from the PORTALS-TGLF
+        validation (de Lara-Montoya et al., Eq. 2). Default radii are those of Rodriguez-Fernandez et al., NF 64 076034 (2024).
+
+            e_c = 1 / <|a/L_c,ref|> * integral |a/L_c - a/L_c,ref| d rho_tor      (between the first and last roa)
+            e   = mean of e_c over channels
+            xi  = 1 - exp(-e^2 / sigma^2)                                         0 = same gradients, 1 = saturated
+
+        Gradients of both states are interpolated at roa; rho_tor at those roa is the reference's. <|a/L_c,ref|> is the mean
+        over roa. The integral is not divided by its span, so e and xi depend on the radii. ti is the first ion.
+        NOTE: Eq. 2 writes e as the SUM over channels; the MEAN is used here, which keeps sigma = 0.18 (its Annex C) from
+        saturating xi when the three channels are combined.
+
+        Returns xi (a single-channel breakdown is channels=["ne"], etc.).
+        """
+
+        gradients = {
+            "te": lambda p: p.derived["aLTe"],
+            "ti": lambda p: p.derived["aLTi"][:, 0],
+            "ne": lambda p: p.derived["aLne"],
+        }
+
+        roa = np.array(roa)
+        rho = np.interp(roa, reference.derived["roa"], reference.profiles["rho(-)"])
+
+        e_channels = []
+        for channel in channels:
+            aL = np.interp(roa, self.derived["roa"], gradients[channel](self))
+            aL_ref = np.interp(roa, reference.derived["roa"], gradients[channel](reference))
+            e_channels.append(np.trapezoid(np.abs(aL - aL_ref), rho) / np.mean(np.abs(aL_ref)))
+
+        e = np.mean(e_channels)
+
+        return float(1 - np.exp(-(e**2) / sigma**2))
+
     def deriveContentByVolumes(self, rhos=[0.5], impurityPosition=3):
         """
         Calculates total particles and energy for ions and electrons, at a given volume
