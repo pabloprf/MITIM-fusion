@@ -153,6 +153,11 @@ class OPTstep:
             fileTraining.replace(fileBackup)
 
 
+        # Training values and variances the models are fitted to (e.g. PORTALS: far-from-target fluxes given a large variance); self.y keeps the evaluated values
+        y_train, yvar_train = self.y, self.yvar
+        if self.surrogate_options.get("training_transform") is not None:
+            y_train, yvar_train = self.surrogate_options["training_transform"](self.outputs, self.y, self.yvar, self.surrogate_options)
+
         with IOtools.timer(f"Fitting of {self.y.shape[-1]} surrogate models for each output"):
 
             for i in range(self.y.shape[-1]):
@@ -215,8 +220,8 @@ class OPTstep:
 
                 # Data to train the surrogate
                 x = self.x
-                y = np.expand_dims(self.y[:, i], axis=1)
-                yvar = np.expand_dims(self.yvar[:, i], axis=1)
+                y = np.expand_dims(y_train[:, i], axis=1)
+                yvar = np.expand_dims(yvar_train[:, i], axis=1)
 
                 if specialTreatment:
                     x, y, yvar = (

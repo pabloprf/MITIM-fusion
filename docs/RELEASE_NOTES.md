@@ -11,6 +11,11 @@ DESCRIPTION
 *   📐 **Gradient metric ξ between two plasma states.** `state.gradient_metric(reference)` returns the local gradient
     metric ξ (0 = same a/LTe, a/LTi, a/Lne as the reference, 1 = saturated) of the PORTALS-TGLF validation, e.g. to score
     a PORTALS-TGLF solution against PORTALS-CGYRO. Channels, r/a radii and σ are arguments.
+*   🎯 **PORTALS surrogates: large variance for evaluations far from flux-matching (opt-in).** New
+    `surrogate_options.training_transform` hook (callable returning the training values and variances the surrogates
+    are fitted to). With `PORTALStools.training_transform_portals`, the turbulent fluxes of a radius where transport misses
+    its target by more than `factor` times the target are fitted with a standard deviation of `std_fraction` times their
+    value, so an early excursion no longer biases the surrogate near the solution. Off by default.
 
 
 ### Bug Fixes

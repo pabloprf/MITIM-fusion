@@ -1014,6 +1014,13 @@ optimization_options:
     # Function to select the GP parameters depending on each channel/radius (superseeds the main optimization namelist)
     surrogate_selection: "import::mitim_modules.portals.PORTALStools.surrogate_selection_portals"
 
+    # Fit, in the turbulent surrogates of each radius, the evaluations far from flux-matching there (|transport - target| > factor x target in
+    # any channel) with a standard deviation of std_fraction x their value. They stop biasing the surrogate where the solution is, but still tell
+    # it that the flux is large there. Residuals and the best point use the evaluated values.
+    # null = fit the evaluated values; "import::mitim_modules.portals.PORTALStools.training_transform_portals" to apply it
+    training_transform: null
+    training_transform_params: {factor: 10.0, std_fraction: 1.0}
+
     # To avoid messing surrogates with exploiding fluxes, remove them from the training set if they are outside of 100 std from the rest of points
     stds_outside: 100       # Standard deviations outside the mean to consider a point as an outlier
     stds_outside_checker: 5 # Check for outliers only if there are at least these many points

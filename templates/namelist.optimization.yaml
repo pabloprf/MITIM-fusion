@@ -148,6 +148,8 @@ surrogate_options:
   TypeKernel: 0             # 0 = Matern 5/2 (default); see BOgraphics for other kernels
   TypeMean: 0               # 0 = constant mean; 1 = linear mean
   surrogate_selection: null  # null = train one GP per output; or a list of output indices to model
+  training_transform: null   # Callable (outputs, train_Y, train_Yvar, surrogate_options) -> (train_Y, train_Yvar) the models are fitted to; null = the evaluated values and variances
+  training_transform_params: {}  # Parameters read by training_transform
 
   additional_constraints: null  # Extra constraints on the GP hyperparameters
 

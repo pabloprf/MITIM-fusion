@@ -1,3 +1,4 @@
+import re
 import torch
 import gpytorch
 import copy
@@ -27,6 +28,39 @@ def surrogate_selection_portals(output, surrogate_options):
     }
 
     return surrogate_options
+
+def training_transform_portals(outputs, y, yvar, surrogate_options):
+    """
+    Give, for the surrogates only, a large variance to the turbulent fluxes of a radius where the evaluation is far from flux-matching:
+    transport (turb + neoc) misses its target by more than `factor` times the target in any channel. Their standard deviation is raised to
+    `std_fraction` times the value. A far point (e.g. a jump to steep gradients after stable start points, with fluxes 100x the target)
+    otherwise dominates the fit of that radius and biases it where the solution is; kept with a large variance, it still tells the surrogate
+    that the flux is large there, so a later jump back to that region is foreseen. The evaluated values (residuals, best point) are not changed.
+    Returns (y, yvar) to fit (evaluations x outputs).
+    """
+
+    params = {"factor": 10.0, "std_fraction": 1.0} | (surrogate_options.get("training_transform_params") or {})
+    idx = {o: k for k, o in enumerate(outputs)}
+    radii = sorted({m.group(2) for o in outputs if (m := re.fullmatch(r"(\w+)_tar_(\d+)", o))}, key=int)
+    yvar = yvar.copy()
+
+    for r in radii:
+        channels = [m.group(1) for o in outputs if (m := re.fullmatch(rf"(\w+)_tar_{r}", o))]
+        miss = []
+        for c in channels:
+            tr = sum(y[:, idx[o]] for o in (f"{c}_tr_turb_{r}", f"{c}_tr_neoc_{r}") if o in idx)
+            tar = y[:, idx[f"{c}_tar_{r}"]]
+            miss.append(np.abs(tr - tar) / np.where(tar != 0, np.abs(tar), np.inf))      # zero target: never far
+        far = (np.array(miss) > params["factor"]).any(axis=0)
+
+        if far.any():
+            print(f"\t- Radius {r}: evaluations {np.where(far)[0].tolist()} fitted by its turbulent surrogates with a {params['std_fraction']*100:.0f}% standard deviation (|transport - target| > {params['factor']}x target)")
+            for c in channels:
+                if (o := f"{c}_tr_turb_{r}") in idx:
+                    k = idx[o]
+                    yvar[far, k] = np.maximum(yvar[far, k], (params["std_fraction"] * y[far, k]) ** 2)
+
+    return y, yvar
 
 def default_portals_transformation_variables(additional_params = []):
     """
