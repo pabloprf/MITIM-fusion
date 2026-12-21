@@ -219,7 +219,7 @@ def jobids_in_queue(job, job_ids):
     connection. The dict is None when slurm gave no verdict (a slurmctld timeout is not "they left").
     '''
     job_ids = [str(j) for j in job_ids]
-    cmd = f'squeue -h -j {",".join(job_ids)} -o "%.15i %.10T"; echo "{FARMINGtools.SqueueAnswer.TRAILER}$?"'
+    cmd = f'squeue -h -j {",".join(job_ids)} -r -o "%.15i %.10T"; echo "{FARMINGtools.SqueueAnswer.TRAILER}$?"'
     out, err = job.execute(cmd, printYN=False)
     out, err = (x.decode(errors='replace') if isinstance(x, bytes) else (x or "") for x in (out, err))
 
@@ -1363,6 +1363,8 @@ class mitim_simulation:
         # (CGYROtools._cgyro_handle_stalled_tasks) can re-write the metadata after every
         # successful resubmit without threading the arg through the polling-loop callback.
         if self._submission_metadata_filename is not None:
+            from mitim_tools.simulation_tools.gk_control.rescue import carry_ledger_to_new_submission
+            carry_ledger_to_new_submission(self)
             self._base_subfolder = settings.base_subfolder
             self._write_submission_metadata(self._base_subfolder)
 

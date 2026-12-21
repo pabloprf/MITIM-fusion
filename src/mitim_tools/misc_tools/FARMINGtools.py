@@ -786,7 +786,7 @@ class mitim_job:
             shellPostCommands=self.shellPostCommands,
             label_log_files=self.label_log_files,
             wait_until_sbatch=waitYN,
-            slurm_allocation=self.machineSettings["slurm"],
+            slurm_allocation=self.current_slurm_allocation(),
             launchSlurm=self.launchSlurm,
             slurm_settings=self.slurm_settings,
         )
@@ -896,6 +896,23 @@ class mitim_job:
         else:
             self._sftp_transfer_with_retry('put', str(local_file), str(remote_path))
 
+    def current_slurm_allocation(self, extra_exclude=None):
+        '''
+        A copy of machineSettings["slurm"] whose "exclude" also holds what config_user.json says NOW (a
+        driver running for days keeps the settings it loaded, so a node excluded since would be ignored)
+        and `extra_exclude` (a node or a list of nodes, e.g. those a rescue found faulty). Nothing the
+        settings already exclude is dropped.
+        '''
+        slurm_allocation = copy.deepcopy((self.machineSettings or {}).get("slurm", {}) or {})
+        if not slurm_allocation:
+            return slurm_allocation
+        exclude = CONFIGread.merge_exclude(slurm_allocation.get("exclude"), CONFIGread.current_slurm_exclude(self.machineSettings), extra_exclude)
+        if exclude:
+            slurm_allocation["exclude"] = exclude
+        else:
+            slurm_allocation.pop("exclude", None)
+        return slurm_allocation
+
     def resubmit_single_task(self, code_call_str, label, exclude_node=None, extra_directives=None):
         '''
         Submit a fresh, single-task (non-array) sbatch that runs `code_call_str`
@@ -937,16 +954,8 @@ class mitim_job:
         parent_name = slurm_settings.get("job-name", "mitim_job")
         slurm_settings["job-name"] = f"{parent_name}{label}"
 
-        # Machine-config slurm allocation copy. Append the bad node to whatever
-        # exclude list was already in machineSettings (preserves operator-set
-        # exclusions); never overwrite an existing entry.
-        slurm_allocation = copy.deepcopy((self.machineSettings or {}).get("slurm", {}))
-        if exclude_node:
-            existing = slurm_allocation.get("exclude")
-            if existing:
-                slurm_allocation["exclude"] = f"{existing},{exclude_node}"
-            else:
-                slurm_allocation["exclude"] = exclude_node
+        # Machine-config slurm allocation copy, its exclude list re-read now, plus the bad node(s)
+        slurm_allocation = self.current_slurm_allocation(exclude_node)
 
         # The SBATCH body: caller-supplied bash, prefixed with the standard
         # mitim banner echoes from create_slurm_execution_files.

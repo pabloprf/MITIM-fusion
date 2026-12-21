@@ -1,5 +1,6 @@
 import os
 import json
+import re
 import socket
 import getpass
 from pathlib import Path
@@ -131,6 +132,40 @@ def read_verbose_level():
     _verbose_level_cache = verbose
     return verbose
 
+def current_slurm_exclude(machine_settings):
+    '''
+    slurm "exclude" of the machine block `machine_settings` came from, read from config_user.json NOW
+    and not from the process cache, so that a driver running for days picks up a node excluded after it
+    started. Settings without "config_block" (submission records written before it existed) find their
+    block by host name. Falls back to the exclude the settings carry when the block cannot be found.
+    '''
+    carried = (machine_settings.get("slurm") or {}).get("exclude")
+    try:
+        with open(config_manager.get(), "r") as f:
+            s = json.load(f)
+    except Exception:
+        return carried
+    block = machine_settings.get("config_block")
+    if block not in s:
+        hosts = [k for k, v in s.items() if isinstance(v, dict) and v.get("machine") == machine_settings.get("machine")]
+        block = hosts[0] if len(hosts) == 1 else None
+    if block is None:
+        return carried
+    return (s[block].get("slurm") or {}).get("exclude")
+
+
+def merge_exclude(*parts):
+    '''One comma-separated slurm exclude list from strings and lists of nodes, each node once, or None.'''
+    nodes = []
+    for part in parts:
+        # commas inside a bracketed range (node[1,4-6]) do not separate nodes
+        for node in (re.split(r",(?![^\[]*\])", part) if isinstance(part, str) else (part or [])):
+            node = str(node).strip()
+            if node and node not in nodes:
+                nodes.append(node)
+    return ",".join(nodes) or None
+
+
 def reset_config_cache():
     """Force re-read of config file and verbose level on next access."""
     global _settings_cache, _verbose_level_cache
@@ -215,6 +250,8 @@ def machineSettings(
 
     machineSettings = MachineConfig({
         "machine": s[machine]["machine"],
+        # the config_user.json block these settings came from (current_slurm_exclude re-reads it)
+        "config_block": machine,
         "user": username,
         "tunnel": None,
         "port": None,

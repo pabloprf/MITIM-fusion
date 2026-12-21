@@ -46,7 +46,15 @@ def _numeric_rows(path, ncols=None):
 
 
 def simulated_times(folder):
-    return [r[0] for r in _numeric_rows(os.path.join(folder, "out.cgyro.time"))]
+    '''
+    t of every row of out.cgyro.time, without the rows whose t does not advance: two CGYRO jobs
+    resumed in the same folder each append their rows while the binaries get one record per output.
+    '''
+    t = []
+    for r in _numeric_rows(os.path.join(folder, "out.cgyro.time")):
+        if not t or r[0] > t[-1]:
+            t.append(r[0])
+    return t
 
 
 def timing_totals(folder):
@@ -127,10 +135,17 @@ def heat_fluxes(folder, nt, nwin):
 
     nwin = min(nwin, nrec)
     record = per_moment * n_moment
-    data = array.array("f" if nbytes == 4 else "d")
-    with open(path, "rb") as f:
-        f.seek((nrec - nwin) * record * nbytes)
-        data.frombytes(f.read(nwin * record * nbytes))
+    data = _records(path, nrec - nwin, nwin, record, nbytes)
+    if path.endswith("ky_cflux"):
+        # an all-zero ky_cflux record next to a normal ky_flux one is a CGYRO write glitch: take ky_flux
+        # for that output (as CGYROoutput._fill_zero_cflux_rows)
+        plain = os.path.join(folder, "bin.cgyro.ky_flux")
+        if os.path.isfile(plain) and os.path.getsize(plain) == size:
+            fallback = _records(plain, nrec - nwin, nwin, record, nbytes)
+            for k in range(nwin):
+                block = slice(k * record, (k + 1) * record)
+                if not any(data[block]) and any(fallback[block]):
+                    data[block] = fallback[block]
 
     q_species = [0.0] * n_species
     for k in range(nwin):
@@ -141,6 +156,15 @@ def heat_fluxes(folder, nt, nwin):
                     q_species[i_species] += data[base + i_species]
     q_species = [q / nwin for q in q_species]
     return {"QeGB": q_species[-1], "QiGB": sum(q_species[:-1])}
+
+
+def _records(path, start, n, record, nbytes):
+    '''Records start .. start+n-1 (each `record` values of `nbytes` bytes) of a binary flux file.'''
+    data = array.array("f" if nbytes == 4 else "d")
+    with open(path, "rb") as f:
+        f.seek(start * record * nbytes)
+        data.frombytes(f.read(n * record * nbytes))
+    return data
 
 
 def flux_outputs(t, floor_time):
@@ -191,13 +215,20 @@ def verdict(folder):
     status += " ratio={:.1f}x_{}".format(ratios[channel], channel)
 
     waived = remaining_h is not None and remaining_h >= g["waive_min_time_hours"]
+    # The flux stretch must span a whole window: just past floor_time it holds a couple of outputs,
+    # and one burst then sets both the ratio and the saturation test
+    stretch = t_now - t[-nflux]
     stop = (ratios[channel] >= g["flux_ratio"]
             and t_now >= g["floor_time"]
+            and stretch >= g["window"]
             and (t_now >= g["min_time"] or waived))
     if stop and g.get("rising_tolerance", 0.1) is not None:
         growth = late_over_early(folder, len(t), nflux, channel, fluxes[channel])
         status += " late/early={}".format("NA" if growth is None else "{:.2f}".format(growth))
-        stop = growth is not None and growth <= 1.0 + g.get("rising_tolerance", 0.1)
+        # two-sided: a flux still falling (an overshoot decaying) has not saturated either
+        stop = growth is not None and abs(growth - 1.0) <= g.get("rising_tolerance", 0.1)
+    elif stretch < g["window"]:
+        status += " stretch={:g}<window".format(stretch)
     return ("STOP " if stop else "WAIT ") + status
 
 
@@ -205,8 +236,8 @@ def late_over_early(folder, nt, nflux, channel, mean_all):
     '''
     Saturation test of the triggering flux: mean of the 2nd half of the flux_outputs stretch over the
     mean of its 1st half (None when the stretch is too short to split or the 1st half is not
-    positive). A ratio stop waits while the flux is still rising: it may not have saturated, and the
-    ratio would only grow. The 1st-half mean is recovered from the whole-stretch mean.
+    positive). A ratio stop waits while the flux is still rising (it may not have saturated, and the
+    ratio would only grow) or still falling (an overshoot decaying). The 1st-half mean is recovered from the whole-stretch mean.
     '''
     nlate = nflux // 2
     if nlate < 1:

@@ -63,7 +63,8 @@ class LedgerEntry:
     child_jobids: list = field(default_factory=list)
     last_action_at: str = None
     status: str = "active"
-    continuation_jobids: list = field(default_factory=list)   # in-place continuations, also in child_jobids
+    continuation_jobids: list = field(default_factory=list)   # in-place continuations (this submission's also in child_jobids)
+    bad_nodes: list = field(default_factory=list)              # nodes a job of this radius failed on, excluded from every resubmit
 
     @classmethod
     def from_json(cls, entry):
@@ -74,6 +75,7 @@ class LedgerEntry:
             last_action_at=entry.get("last_action_at"),
             status=str(entry.get("status", "active")),
             continuation_jobids=list(entry.get("continuation_jobids", []) or []),
+            bad_nodes=list(entry.get("bad_nodes", []) or []),
         )
 
     def to_json(self):
@@ -85,6 +87,8 @@ class LedgerEntry:
         }
         if self.continuation_jobids:
             entry["continuation_jobids"] = self.continuation_jobids
+        if self.bad_nodes:
+            entry["bad_nodes"] = self.bad_nodes
         return entry
 
     @property
@@ -119,6 +123,11 @@ class StallRescuer:
     run length is trimmed so the continuation ends at the original t_end (.mitim_t_end) and it is
     resubmitted alone (restart_flag 1, t continues). Capped at `max_continuations_per_rho`, counted apart
     from the stall retries; 0 (no rescue_interrupted) turns it off.
+
+    A radius whose job FAILED (or lost its node) before writing out.cgyro.timing is a start-up fault
+    (e.g. a GPU that cannot be initialised): it is resubmitted like a stall, within max_resubmits_per_rho,
+    on another node. Every node a job of the evaluation failed on is kept in the ledger and excluded from
+    all later resubmits and continuations, on top of the config_user.json exclude list read at that moment.
     '''
 
     CLEANUP_FILES = ["out.cgyro.timing", "out.cgyro.tag", "out.cgyro.info", "slurm_output.dat", "slurm_error.dat"]
@@ -236,6 +245,13 @@ class StallRescuer:
         if target is None:
             return
         slurm_state, running_s = self._slurm_state(target)
+        if self._startup_fault(row, slurm_state):
+            node = self._node_of_target(target)
+            print(f"\t    * slurm reports {target} {slurm_state} before CGYRO wrote any output (start-up fault on "
+                  f"{node or 'an unknown node'}); resubmitting it elsewhere", typeMsg='w')
+            if self._clean_remote(folder):
+                self._resubmit(folder, entry, attempt, rescuing_child, failed_node=node)
+            return
         if self._slurm_says_dead(folder, target, entry, slurm_state):
             return
         if self._restarted_recently(target, slurm_state, running_s, threshold):
@@ -245,6 +261,33 @@ class StallRescuer:
         if not self._clean_remote(folder):
             return
         self._resubmit(folder, entry, attempt, rescuing_child, stalled_on_node=running_s is not None)
+
+    # sacct end states of a job that died on its own rather than by the wall clock or a user
+    STARTUP_FAULT_STATES = (SlurmState.FAILED, SlurmState.NODE_FAIL)
+
+    def _startup_fault(self, row, slurm_state):
+        '''The job is dead and its radius never wrote out.cgyro.timing: a fault of the node, not of CGYRO's numerics.'''
+        return row["effective"] == TaskState.STALLED_INIT.value and SlurmState.from_token(slurm_state) in self.STARTUP_FAULT_STATES
+
+    def _node_of_target(self, target):
+        '''Node(s) `target` ran on, from sacct (the job has left squeue), or None.'''
+        try:
+            out, _ = self.job.execute(f"sacct -j {target} -X --format=NodeList -n -P", printYN=False)
+        except Exception:
+            return None
+        if isinstance(out, bytes):
+            out = out.decode(errors='replace')
+        node = next((l.strip() for l in (out or "").splitlines() if l.strip()), "")
+        return node if node and node.lower() not in ("none", "none assigned") else None
+
+    def _exclude(self, entry, new_node=None):
+        '''Every node a job of this evaluation failed on (recording `new_node` on this radius's entry first).'''
+        if new_node and new_node not in entry.bad_nodes:
+            entry.bad_nodes.append(new_node)
+        nodes = list(entry.bad_nodes)
+        for other in self.ledger.values():
+            nodes += [n for n in (other.get("bad_nodes") or []) if n not in nodes]
+        return ",".join(nodes) or None
 
     def _slurm_state(self, target):
         '''_slurm_state_for_target, asked once per target and poll (the continuation and the stall pass share it).'''
@@ -299,9 +342,12 @@ class StallRescuer:
             return False
 
         n = entry.n_continuations + 1
-        bad_node = self.job.node_of(self.array_index_by_folder.get(folder)) if (state is SlurmState.NODE_FAIL and not rescuing_child) else None
+        bad_node = None
+        if state is SlurmState.NODE_FAIL:
+            bad_node = self._node_of_target(target) if rescuing_child else self.job.node_of(self.array_index_by_folder.get(folder))
+        exclude = self._exclude(entry, bad_node)
         try:
-            new_jobid = self.job.resubmit_single_task(code_call_str, f"_continue_{Path(folder).name}_c{n}", exclude_node=bad_node)
+            new_jobid = self.job.resubmit_single_task(code_call_str, f"_continue_{Path(folder).name}_c{n}", exclude_node=exclude)
         except Exception as e:
             print(f"\t  - [continue] {folder}: resubmit_single_task raised ({type(e).__name__}: {e}); will retry next poll", typeMsg='w')
             return False
@@ -318,7 +364,7 @@ class StallRescuer:
         self.metadata_dirty = True
         print(
             f"\t  - [continue] {folder}: {target} ended {slurm_state} at t_tag={t_tag:g}; continuing in place to "
-            f"t_end={t_end:g}{note}: jobid={new_jobid} (continuation {n}/{self.continuation_cap}, exclude={bad_node})",
+            f"t_end={t_end:g}{note}: jobid={new_jobid} (continuation {n}/{self.continuation_cap}, exclude={exclude})",
             typeMsg='i',
         )
         return True
@@ -377,6 +423,7 @@ class StallRescuer:
         '''
         if entry.child_jobids:
             return entry.child_jobids[-1], True
+        # the radius runs in this submission's own array element (also after an in-place rescue)
         array_idx = self.array_index_by_folder.get(folder)
         if array_idx is not None and self.job.jobid is not None:
             return f"{self.job.jobid}_{array_idx}", False
@@ -451,14 +498,15 @@ class StallRescuer:
             return False
         return True
 
-    def _resubmit(self, folder, entry, attempt, rescuing_child, stalled_on_node=False):
+    def _resubmit(self, folder, entry, attempt, rescuing_child, stalled_on_node=False, failed_node=None):
         # Bad-node exclusion: the node of THIS array element, from the squeue rows of the last poll
         # (the whole array's node list would exclude healthy nodes too), and only when sacct confirmed
         # the element has been running there for longer than the kill threshold, i.e. the hang happened
         # on that node. Child rescues have no tracked per-jobid node, so slurm places them freely.
-        bad_node = None
-        if stalled_on_node and not rescuing_child:
+        bad_node = failed_node
+        if bad_node is None and stalled_on_node and not rescuing_child:
             bad_node = self.job.node_of(self.array_index_by_folder.get(folder))
+        exclude = self._exclude(entry, bad_node)
 
         code_call_str = self.per_folder_commands.get(folder)
         if not code_call_str:
@@ -467,7 +515,7 @@ class StallRescuer:
 
         label = f"_resubmit_{Path(folder).name}_a{attempt}"
         try:
-            new_jobid = self.job.resubmit_single_task(code_call_str, label, exclude_node=bad_node)
+            new_jobid = self.job.resubmit_single_task(code_call_str, label, exclude_node=exclude)
         except Exception as e:
             print(f"\t    * resubmit_single_task raised ({type(e).__name__}: {e}); ledger NOT incremented (will retry next poll)", typeMsg='w')
             return
@@ -479,7 +527,7 @@ class StallRescuer:
         entry.child_jobids.append(new_jobid)
         entry.last_action_at = _utc_now()
         self.metadata_dirty = True
-        print(f"\t    * rescued {folder}: new jobid={new_jobid} (attempt {attempt}/{self.cap}, exclude={bad_node})", typeMsg='i')
+        print(f"\t    * rescued {folder}: new jobid={new_jobid} (attempt {attempt}/{self.cap}, exclude={exclude})", typeMsg='i')
 
 
 def _cgyro_handle_stalled_tasks(sim, rows, session=None):
@@ -514,6 +562,21 @@ def _raise_held(sim, held, found, held_marker):
     )
 
 
+def _raise_capped(sim, capped, found, cap):
+    '''Stop before staging anything: each radius that already used its max_continuations_per_rho in-place continuations.'''
+    job = sim.simulation_job
+    lines = [f"{rel} (resume t={found[rel][1]})" for rel in capped]
+    on_hold = hold_dependent_jobs()
+    chain = (f"\nPut on hold the queued jobs that depend on this one ({', '.join(on_hold)}); once the radius is dealt "
+             f"with, continue the chain with: scontrol release {','.join(on_hold)}" if on_hold else "")
+    raise RuntimeError(
+        f"[MITIM] radii already continued in place {cap} time(s) (max_continuations_per_rho) and still unfinished "
+        f"(scratch {job.folderExecution}):\n\t" + "\n\t".join(lines) + "\nNot relaunched. Accept the flux so far with a "
+        f"manual {markers.BUDGET_TAG} (first line 'STOP t=<t> manual=<why>'), raise max_continuations_per_rho, or delete "
+        f"its scratch folder to start it afresh.{chain}"
+    )
+
+
 def _restart_output(token):
     '''The output index a run resumes from (first token of out.cgyro.tag), or None unless a positive integer.'''
     token = str(token or "").strip()
@@ -543,13 +606,14 @@ def _trim_time_key(text, spec, done, total=None):
 
 def _continuations_in_queue(sim, rels):
     '''
-    {rel: jobid} of the radii among `rels` whose in-place continuation (StallRescuer) of an earlier
-    submission is still queued or running, from the ledger that submission left on `sim`. squeue giving
-    no verdict counts as still there: a second CGYRO in the same folder is the outcome to avoid.
+    {rel: jobid} of the radii among `rels` whose latest job of an earlier submission (an in-place
+    continuation or a stall resubmit, StallRescuer) is still queued or running, from the ledger that
+    submission left on `sim`. squeue giving no verdict counts as still there: a second CGYRO in the same
+    folder is the outcome to avoid.
     '''
     ledger = getattr(sim, "_resubmit_ledger", None) or {}
     entries = {rel: LedgerEntry.from_json(ledger.get(rel)) for rel in rels}
-    latest = {rel: e.child_jobids[-1] for rel, e in entries.items() if e.continuation_jobids}
+    latest = {rel: e.child_jobids[-1] for rel, e in entries.items() if e.child_jobids}
     if not latest:
         return {}
     from mitim_tools.simulation_tools.SIMtools import jobids_in_queue
@@ -631,6 +695,7 @@ def rescue_interrupted_runs(sim, kwargs_run, folders, folders_red, input_file):
     spec = sim.run_specifications.get("rescue_spec")
     sim.simulation_job.preserve_subfolders = []
     sim._finished_in_scratch = []
+    sim._rescued_in_place = []
     if not (kwargs_run.get("rescue_interrupted", False) and spec):
         return []
     if getattr(sim.simulation_job, "run_in_place", False):
@@ -671,6 +736,15 @@ def rescue_interrupted_runs(sim, kwargs_run, folders, folders_red, input_file):
     if held:
         _raise_held(sim, held, found, held_marker)
 
+    # max_continuations_per_rho holds across driver links: a radius that used them all is not relaunched
+    cap = int((getattr(sim, "auto_resubmit_settings", None) or {}).get("max_continuations_per_rho", 0) or 0)
+    ledger = getattr(sim, "_resubmit_ledger", None) or {}
+    capped = [rel for folder_sim_this, rel in zip(folders, folders_red)
+              if cap and rel in found and not found[rel][3] and LedgerEntry.from_json(ledger.get(rel)).n_continuations >= cap
+              and same_input(folder_sim_this, found[rel][0])]
+    if capped:
+        _raise_capped(sim, capped, found, cap)
+
     rescued, finished = [], []
     for folder_sim_this, rel in zip(folders, folders_red):
         if rel not in found:
@@ -710,4 +784,31 @@ def rescue_interrupted_runs(sim, kwargs_run, folders, folders_red, input_file):
 
     sim.simulation_job.preserve_subfolders = rescued + finished
     sim._finished_in_scratch = finished
+    sim._rescued_in_place = rescued
     return finished
+
+
+def carry_ledger_to_new_submission(sim):
+    '''
+    The stall/continuation ledger of a NEW submission of an evaluation (a later driver link), built from
+    the one the previous submission left on `sim`, so that one record per radius survives driver links:
+      - a radius rescue_interrupted_runs continued in place keeps its history (stall retries, in-place
+        continuations) and this submission's element is counted as one more continuation, so
+        max_continuations_per_rho holds across links. Its old child jobs belong to the previous
+        submission: they are dropped from child_jobids, so the stall and continuation passes act on the
+        radius's own array element and never on a dead job of an earlier link (which once started a
+        second CGYRO in the same folder);
+      - any other radius starts afresh in this submission: its entry is dropped.
+    '''
+    old = getattr(sim, "_resubmit_ledger", None) or {}
+    jobid = getattr(sim.simulation_job, "jobid", None)
+    index = (getattr(sim, "kwargs_organize", None) or {}).get("array_index_by_folder", {})
+    new = {}
+    for rel in getattr(sim, "_rescued_in_place", None) or []:
+        entry = LedgerEntry.from_json(old.get(rel))
+        entry.continuation_jobids.append(f"{jobid}_{index[rel]}" if rel in index else str(jobid))
+        entry.child_jobids, entry.status, entry.last_action_at = [], "active", _utc_now()
+        new[rel] = entry.to_json()
+        print(f"\t- [rescue] {rel}: continued in place by this submission, in-place continuation "
+              f"{entry.n_continuations} of the evaluation", typeMsg="i")
+    sim._resubmit_ledger = new
