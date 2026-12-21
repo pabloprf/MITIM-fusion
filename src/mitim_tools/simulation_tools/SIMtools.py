@@ -213,6 +213,37 @@ def slurm_allocation_hostnames():
         return []
 
 
+def _stash_staged_inputs(folders, tmpFolder):
+    '''
+    Every staged folder under <tmpFolder>/.mitim_staged_inputs/<i> (hard links, so multi-GB restart files
+    cost nothing; a copy where linking fails); returns that folder. Not sent: send() tars its own lists.
+    '''
+    stash = Path(tmpFolder) / ".mitim_staged_inputs"
+    shutil.rmtree(stash, ignore_errors=True)
+    for i, folder in enumerate(folders):
+        if Path(folder).is_dir():
+            shutil.copytree(folder, stash / str(i), copy_function=_link_or_copy)
+    return stash
+
+
+def _restore_staged_inputs(folders, stash):
+    '''Put back, from the stash, every staged folder a failed retrieval removed or emptied.'''
+    for i, folder in enumerate(folders):
+        kept = stash / str(i)
+        if kept.is_dir():
+            shutil.rmtree(folder, ignore_errors=True)
+            shutil.copytree(kept, folder, copy_function=_link_or_copy)
+
+
+def _link_or_copy(src, dst):
+    '''shutil.copytree copy_function: a hard link, or a copy when the file system refuses one.'''
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+    return dst
+
+
 def jobids_in_queue(job, job_ids):
     '''
     ({jobid: state} of the `job_ids` squeue still lists, the parsed answer), asked on the job's live
@@ -1272,34 +1303,42 @@ class mitim_simulation:
         '''
         executes = settings.run_type is RunType.NORMAL
 
-        attempts = 0
-        while True:
-            try:
-                self.simulation_job.run(
-                    waitYN=executes,
-                    removeScratchFolders=True,
-                    attempts_execution=settings.attempts_execution,
-                    helper_lostconnection=settings.helper_lostconnection,
-                    execute_case_flag=executes,
-                    )
-                break
-            except LOGtools.InteractiveTerminalError as exc:
-                # A failed retrieval removes the local rho folders (they are both the staged
-                # inputs and the retrieval targets) and may recreate them holding only partial
-                # outputs, so test for the input file itself: a repeat without it re-sends
-                # outputs-only folders and fails again (e.g. NEO's FileNotFoundError 'input.neo').
-                if any(not (Path(f) / settings.input_file).exists() for f in folders):
-                    raise RuntimeError(
-                        f"[MITIM] {settings.code.upper()} run did not return its expected outputs and the staged "
-                        f"inputs under {settings.tmpFolder} are gone; not retrying. Check {settings.tmpFolder}/mitim_farming.err "
-                        f"and the code's own logs in the scratch folder. Cause: {exc}"
-                    ) from exc
-                if attempts >= 1:
-                    # The retry was already spent; a second failure is not random,
-                    # and falling through would organize results of a run that never produced them
-                    raise
-                print('\n\t Run wanted to crash because interactive terminal is not allowed in this bash job, but repeating once to see if error was random')
-                attempts += 1
+        # A failed retrieval removes the local rho folders (they are both the staged inputs and the
+        # retrieval targets), so they are kept aside until the retry decision: one transient launch
+        # failure must not leave nothing to send again
+        stash = _stash_staged_inputs(folders, settings.tmpFolder) if executes else None
+        try:
+            attempts = 0
+            while True:
+                try:
+                    self.simulation_job.run(
+                        waitYN=executes,
+                        removeScratchFolders=True,
+                        attempts_execution=settings.attempts_execution,
+                        helper_lostconnection=settings.helper_lostconnection,
+                        execute_case_flag=executes,
+                        )
+                    break
+                except LOGtools.InteractiveTerminalError as exc:
+                    if stash is not None and attempts < 1:
+                        _restore_staged_inputs(folders, stash)
+                    # Test for the input file itself: a repeat without it re-sends outputs-only folders and
+                    # fails again (e.g. NEO's FileNotFoundError 'input.neo')
+                    if any(not (Path(f) / settings.input_file).exists() for f in folders):
+                        raise RuntimeError(
+                            f"[MITIM] {settings.code.upper()} run did not return its expected outputs and the staged "
+                            f"inputs under {settings.tmpFolder} are gone; not retrying. Check {settings.tmpFolder}/mitim_farming.err "
+                            f"and the code's own logs in the scratch folder. Cause: {exc}"
+                        ) from exc
+                    if attempts >= 1:
+                        # The retry was already spent; a second failure is not random,
+                        # and falling through would organize results of a run that never produced them
+                        raise
+                    print('\n\t Run wanted to crash because interactive terminal is not allowed in this bash job, but repeating once to see if error was random')
+                    attempts += 1
+        finally:
+            if stash is not None:
+                shutil.rmtree(stash, ignore_errors=True)
 
         if not executes:
             return

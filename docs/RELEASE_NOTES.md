@@ -32,6 +32,10 @@ DESCRIPTION
     error instead of a new launch; a dead job of an earlier link is never continued next to the radius's new element
     (two CGYRO jobs once wrote to one folder). A start-up node fault is resubmitted once on another node, failed nodes
     stay excluded, and the slurm `exclude` of `config_user.json` is re-read at every submission.
+*   🐛 **Codes launched through Open MPI survive a refused daemon launch.** When mpirun's per-node daemon `srun` fails
+    ("srun returned non-zero exit status ... from launching the per-node daemon", seen for NEO on multi-node jobs),
+    the dispatch is re-run after the same waits as a SLURM step refusal instead of failing the PORTALS link, and the
+    staged inputs are kept until the retry decision, so the one blocking-mode retry has something to send again.
 *   🐛 **CGYRO fluxes: zero `ky_cflux` outputs and premature cost-guard stops.** All-zero `bin.cgyro.ky_cflux` outputs
     (a CGYRO write glitch on large grids) are read from `bin.cgyro.ky_flux`, with a warning, instead of pulling the
     averages down; repeated `out.cgyro.time` rows are read once. The cost guard no longer stops a radius on a flux

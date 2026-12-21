@@ -67,6 +67,12 @@ New handling of jobs in remote or local clusters. Example use:
 # these waits (seconds), on top of attempts_execution.
 SRUN_STEP_REFUSAL_WAITS = (60, 120, 240)
 SRUN_STEP_REFUSAL_PATTERNS = ("Unable to create step for job", "Job/step already completing or completed")
+# The same refusal met by an Open MPI mpirun, which starts its per-node daemons with srun and reports only that this srun
+# failed (one line per launch, matched line by line): PRRTE ("srun returned non-zero exit status (256) from launching /
+# the per-node daemon", seen 3 times in 2 days on 4-node jobs with no step record left in sacct) and the older ORTE.
+# Re-run after the same waits; the srun shim cannot help here (the daemon launch is a multi-task srun).
+MPI_DAEMON_LAUNCH_PATTERNS = ("srun returned non-zero exit status", "ORTE was unable to reliably start one or more daemons",
+                              "An ORTE daemon has unexpectedly failed after launch")
 
 # Fallback for jobs with srun_shim_on_refusal (local bash dispatch only): once a job has run past its --time-min,
 # Perlmutter refuses every new step for the rest of the job (two-job test, 2026-10-19), so waiting cannot help.
@@ -154,6 +160,14 @@ def srun_step_refusals(error):
     if not error:
         return 0
     return sum(any(p in line for p in SRUN_STEP_REFUSAL_PATTERNS)
+               for line in error.decode("utf-8", errors="ignore").splitlines())
+
+
+def mpi_daemon_launch_failures(error):
+    '''Number of failed MPI daemon launches (MPI_DAEMON_LAUNCH_PATTERNS) in a dispatch's stderr (bytes or None).'''
+    if not error:
+        return 0
+    return sum(any(p in line for p in MPI_DAEMON_LAUNCH_PATTERNS)
                for line in error.decode("utf-8", errors="ignore").splitlines())
 
 
@@ -1120,18 +1134,20 @@ class mitim_job:
                         print("\t* The outputs of this dispatch come from a run WITHOUT srun (SLURM step-refusal fallback)", typeMsg="w")
                     break
 
-                refusals = srun_step_refusals(error)
+                # srun step refusals, and MPI daemon launches that srun refused (no shim for those)
+                step_refusals = srun_step_refusals(error)
+                refusals = step_refusals + mpi_daemon_launch_failures(error)
                 refusals_seen += refusals
                 if refusals and refusals_seen == refusals:
                     past_time_min = slurm_past_time_min()
-                if refusals and self._srun_shim_applies():
+                if step_refusals and self._srun_shim_applies():
                     shim_reruns += 1
                     slurm_job_snapshot(self.folder_local, "step refusal, before re-run without srun")
                     self._activate_srun_shim()
                 elif refusals and past_time_min is None and refusal_reruns < len(SRUN_STEP_REFUSAL_WAITS):
                     wait = SRUN_STEP_REFUSAL_WAITS[refusal_reruns]
                     refusal_reruns += 1
-                    print(f"\t* SLURM refused {refusals} job step(s) ('{SRUN_STEP_REFUSAL_PATTERNS[0]}') and outputs are missing: "
+                    print(f"\t* SLURM refused {refusals} job step(s) ('{SRUN_STEP_REFUSAL_PATTERNS[0]}' or an MPI daemon launch) and outputs are missing: "
                           f"re-running the same dispatch in {wait}s (step-refusal re-run {refusal_reruns}/{len(SRUN_STEP_REFUSAL_WAITS)})", typeMsg="w")
                     slurm_job_snapshot(self.folder_local, f"step refusal, before re-run {refusal_reruns}")
                     time.sleep(wait)

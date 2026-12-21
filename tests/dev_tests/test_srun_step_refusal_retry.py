@@ -66,7 +66,16 @@ def _harness(tty):
         FARMINGtools.time.sleep, CONFIGread.read_verbose_level, sys.stdin, LOGtools.query_yes_no = saved
 
 
-def _job(fail_times):
+# Open MPI (PRRTE) when the srun that starts its per-node daemon fails, once per launch
+MPI_DAEMON_FAILURE = (b"--------------------------------------------------------------------------\n"
+                      b"srun returned non-zero exit status (256) from launching\n"
+                      b"the per-node daemon. You may debug this problem further\n"
+                      b"by augmenting the cmd line with:\n"
+                      b"* \"--debug-daemons\"\n"
+                      b"--------------------------------------------------------------------------\n")
+
+
+def _job(fail_times, error=REFUSAL * 5):
     """Local in-place job whose execute() is refused `fail_times` times, then writes the output."""
     folder = Path(tempfile.mkdtemp())
     job = FARMINGtools.mitim_job(folder)
@@ -80,7 +89,7 @@ def _job(fail_times):
     def execute(command_str, **kwargs):
         calls.append(command_str)
         if len(calls) <= fail_times:
-            return b"NEO b49339750\n", REFUSAL * 5
+            return b"NEO b49339750\n", error
         (folder / FOLDER / OUTPUT).write_text("fluxes\n")
         return b"NEO b49339750\n", b""
 
@@ -243,6 +252,51 @@ def test_outputs_only_folder_is_not_repeated():
     print("PASS test_outputs_only_folder_is_not_repeated")
 
 
+def test_mpi_daemon_launch_failure_is_rerun():
+    # B-080: a NEO started through mpirun, whose per-node daemon srun failed for all 7 radii
+    assert FARMINGtools.mpi_daemon_launch_failures(MPI_DAEMON_FAILURE * 7) == 7
+    assert FARMINGtools.srun_step_refusals(MPI_DAEMON_FAILURE * 7) == 0
+    job, calls = _job(fail_times=1, error=MPI_DAEMON_FAILURE * 7)
+    # opted into the srun shim: it cannot help a multi-task daemon launch, so the timed re-run is used
+    job.srun_shim_on_refusal, job._execution_files_args, job.launchSlurm = True, {}, False
+    assert job._srun_shim_applies()
+    with _harness(tty=False) as (slept, log, asked):
+        _run(job)
+    out = log.getvalue()
+    assert len(calls) == 2 and slept == [60], (calls, slept)
+    assert "SLURM refused 7 job step(s)" in out and "WITHOUT srun" not in out, out
+    assert (job.folder_local / FOLDER / OUTPUT).exists()
+    print("PASS test_mpi_daemon_launch_failure_is_rerun")
+
+
+def test_dispatch_blocking_restores_the_staged_inputs():
+    # B-080: the failed retrieval removed the rho folder (staged input and retrieval target at once);
+    # the repeat must find the staged input again instead of giving up
+    tmp = Path(tempfile.mkdtemp())
+    rho = tmp / "rho_0.5"
+    rho.mkdir()
+    (rho / "input.neo").write_text("N_ENERGY=6\n")
+    calls = []
+
+    def run(**kwargs):
+        calls.append((rho / "input.neo").read_text())
+        if len(calls) == 1:
+            shutil.rmtree(rho)
+            raise FARMINGtools.MissingOutputsError("[MITIM] Dispatch ... SLURM refused 7 job step(s)")
+
+    organized = []
+    sim = types.SimpleNamespace(simulation_job=types.SimpleNamespace(run=run),
+                                _organize_results=lambda *a, **k: organized.append(1), _verify_completion=lambda *a: None)
+    settings = types.SimpleNamespace(run_type=SIMtools.RunType.NORMAL, attempts_execution=1, helper_lostconnection=False,
+                                     code="neo", tmpFolder=tmp, input_file="input.neo", files_to_retrieve=[],
+                                     optional_files_to_retrieve=[])
+    with contextlib.redirect_stdout(io.StringIO()):
+        SIMtools.mitim_simulation._dispatch_blocking(sim, None, [rho], settings)
+    assert calls == ["N_ENERGY=6\n"] * 2 and organized == [1], calls
+    assert not (tmp / ".mitim_staged_inputs").exists(), "the stash is removed once the dispatch is over"
+    print("PASS test_dispatch_blocking_restores_the_staged_inputs")
+
+
 if __name__ == "__main__":
     folders_before = set(Path(tempfile.gettempdir()).glob("tmp*"))
     test_refusal_is_rerun_until_success()
@@ -253,6 +307,8 @@ if __name__ == "__main__":
     test_interactive_session_still_prompts()
     test_dispatch_blocking_carries_the_cause()
     test_outputs_only_folder_is_not_repeated()
+    test_mpi_daemon_launch_failure_is_rerun()
+    test_dispatch_blocking_restores_the_staged_inputs()
     for folder in set(Path(tempfile.gettempdir()).glob("tmp*")) - folders_before:
         shutil.rmtree(folder, ignore_errors=True)
     print("\nALL PASS")
