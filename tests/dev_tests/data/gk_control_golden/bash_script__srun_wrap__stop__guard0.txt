@@ -235,7 +235,12 @@ while kill -0 $_lb_pid 2>/dev/null; do
     # past min_time: stop right after the next restart write (out.cgyro.tag is rewritten with
     # every bin.cgyro.restart) so the blob a later iteration warm-starts from is whole
     _lb_m0=$(_lb_mt "$_lb_dir/out.cgyro.tag")
-    while kill -0 $_lb_pid 2>/dev/null && [ "$(_lb_mt "$_lb_dir/out.cgyro.tag")" = "$_lb_m0" ]; do sleep 5; done
+    while kill -0 $_lb_pid 2>/dev/null && [ "$(_lb_mt "$_lb_dir/out.cgyro.tag")" = "$_lb_m0" ]; do
+        (( _lb_stop == 1 )) && [ ! -f "$_lb_dir/mitim_stop" ] && break
+        sleep 5
+    done
+    # the stop request was withdrawn while waiting (mitim_stop removed): back to watching, the budget is judged again
+    if (( _lb_stop == 1 )) && [ ! -f "$_lb_dir/mitim_stop" ]; then continue; fi
     sleep 5
     _lb_t=$(tail -n1 "$_lb_dir/out.cgyro.time" 2>/dev/null | awk '{print $1+0}')
     echo "$([ $_lb_stop = 1 ] && echo STOP || echo BUDGET) t=$_lb_t elapsed=$(( $(date +%s) - _lb_t0 ))s budget=${_lb_budget}s min_time=$_lb_min" > "$_lb_dir/mitim_budget.tag"
