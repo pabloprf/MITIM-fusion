@@ -41,6 +41,10 @@ DESCRIPTION
     averages down; repeated `out.cgyro.time` rows are read once. The cost guard no longer stops a radius on a flux
     stretch shorter than `window` nor while its flux is still falling (saturation test now two-sided).
 
+*   🐛 **MDSplus fetchers no longer take real data for an absent signal.** When the server-side resample of a long raw
+    node fails (it raises, or returns a scalar), the DIII-D/C-Mod fetchers read the full record once and average it
+    locally instead of caching the signal as a "no data" miss; a cached miss now also records its reason.
+
 ### Changes for developers (internal execution)
 
 *   🔎 **NEW CHANGE**, description
