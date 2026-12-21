@@ -50,6 +50,10 @@ DESCRIPTION
     `optimization_results.out`; `PORTALSanalyzer` repeats it on reading and `plotMetrics` marks that gradient with a red
     open square. Such a point, converged or not, may be pinned by the bound rather than solved.
 
+*   🐛 **Optimization and MAESTRO logs survive a resume and can be followed live.** A run resumed without `--cold` (MAESTRO:
+    without `--coldstart`) appends to `Outputs/optimization_log.txt` (`maestro.log`) after a "Run resumed" line instead
+    of wiping it, and the log is line-buffered: before, it stayed empty until the run ended when the run printed little.
+
 ### Changes for developers (internal execution)
 
 *   🔎 **NEW CHANGE**, description

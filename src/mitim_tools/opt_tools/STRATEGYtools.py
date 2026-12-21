@@ -494,7 +494,7 @@ class MITIM_BO:
 
             # Logger
             if not ENABLE_EMBED and write_log_file:
-                sys.stdout = LOGtools.Logger(logFile=self.folderOutputs / "optimization_log.txt", writeAlsoTerminal=True)
+                sys.stdout = LOGtools.Logger(logFile=self.folderOutputs / "optimization_log.txt", append=not self.cold_start, writeAlsoTerminal=True)
             elif not write_log_file:
                 # Without the Logger, prints flow straight to whatever fd was
                 # captured by the shell. Under slurm that fd is a FILE
