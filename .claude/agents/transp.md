@@ -239,7 +239,9 @@ from mitim_modules.maestro.utils.TRANSPbeat import _extraction_index
 it = _extraction_index(c, "saw-1")                 # same grammar as extract_at
 p = c.to_profiles(time_extraction=c.t[it])         # single slice; time_window=W averages |t - t0| <= W
 ```
-`time_window` is a HALF-width in seconds, trapezoidal in time. `time_extraction=None` means
+`time_window` is a HALF-width in seconds, trapezoidal in time. Before September 2026 it was the
+FULL width, so a script written earlier now averages twice as long without any error; the clue is
+the warning `Requested window exceeds the run limits ... truncated`. `time_extraction=None` means
 `c.t[c.ind_saw]`; a negative value counts back from the last time. MAESTRO's `finalize()` also
 applies a flattop floor (`min_extraction_flattop_fraction`) you must reproduce to match it
 (`_apply_flattop_floor`). The quickest exact answer is the beat log line
@@ -412,7 +414,10 @@ UFILEs included.
 Known switch pairs (from the TRANSP documentation and from use; check the namelist in hand):
 - Particle confinement time: `nltaup = T` takes it from the `TPI` UFILE (`PRETPI` / `EXTTPI`), and
   `tauph(i)`, `taupo` are then ignored. `nltaup = F` uses `tauph`, `taupo`. Decks built by other
-  tools often attach a constant `TPI` file by default.
+  tools often attach a constant `TPI` file by default. Confirmed by a run: with `nltaup = T`, moving
+  `tauph` (x0.5, x2) or `taupo` (x0.5, x2) left the wall source unchanged to the third digit, while
+  scaling the `TPI` file x0.5 / x2 changed it x2.1 / x0.44 inside r/a 0.85-0.95 (it goes as
+  1/tau_p), and N_D / (wall + beam source) followed the `TPI` value.
 - Recycling: `nlrcyc = T` takes recycling from a UFILE and the confinement time becomes an output.
 - q profile: `nlqdata = T` takes q from the `QPR` UFILE; `nlqdata = F` evolves it by current diffusion.
 - Gas flow comes from its own UFILE when attached.
