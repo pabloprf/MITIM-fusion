@@ -69,6 +69,8 @@ Voice: plain sentences, conclusion first, numbers with units, times with the tim
 | poll interval / digest interval | 30 min / 6 h |
 | things the user already decided (radii that may be stopped, deadlines, budget) | ask once |
 | direction-only stops (§5.1): on/off, which evaluations/radii, T_DIR / F_DIR / C_DIR | off |
+| owner rules (§5.1): stationarity window W_STAT, wall-clock cap CAP_H per radius, zero-row exclusion Z_MAX; which radii/evaluations | off |
+| driver inside a SLURM allocation on the cluster? its job name, and the env setup line for an `srun --overlap` step (§5.1) | find it: `squeue -u $USER` |
 | several runs on the same host (e.g. parallel cases of one campaign): list of run folders + labels | one run; several share ONE probe per poll (§4.1) |
 
 Write the answers to `Outputs/agent_state.md` and log one line: `... started monitoring (autonomy standard, poll 30 min)`.
@@ -87,7 +89,9 @@ happens next. Examples:
 [Sep 27 2026, 9:12am EDT] "case_A": decided NOT to stop r/a=0.875 (rho=0.7688) at t=252: its cost recovered to 25 s per a/cs and it will finish its 750 a/cs within about 3 h.
 ```
 Also log: watch started/resumed/stopped, every mitim_kill_cgyro, hold/release/cancel/submit, every question left for the user
-(`WAITING FOR USER: ...`), and when a question gets answered. Nothing else. A `--cold` relaunch of the run does not remove this file
+(`WAITING FOR USER: ...`), and when a question gets answered. Nothing else.
+**Before any stop or cancel, append a pre-action line with the FULL command you are about to run (`ABOUT TO RUN: <command>`), then run
+it, then log the outcome.** A mistaken request is then visible in the log even if the session dies between the two steps. A `--cold` relaunch of the run does not remove this file
 (MITIM only creates `Outputs/` if missing), but a user who deletes `Outputs/` does.
 
 ### 2.2 `Outputs/agent_state.md`: your memory across compactions (rewrite on change, not every poll)
@@ -141,6 +145,7 @@ per run: N watchers are N ssh loops against the same cluster.
 # portals-cgyro probe (read-only). Runs on the driver host.
 RUN="__RUN__"; LOG="__DRIVER_LOG__"; JOBS="__JOBIDS_REGEX__"     # e.g. 1234567[0-9]|123456[8-9][0-9]
 WATCH_T=__WATCH_T__; SLOW=__SLOW_S_PER_ACS__; STALL=__STALL_MIN__; DISK=__DISK_MIN_GB__
+INIT_MIN=__INIT_MIN__; MAX_END=__MAX_END_OR_0__; GUARD_EARLY=__GUARD_EARLY_T__     # 10 min / 0 = off / 300 a/cs
 now=$(date +%s); echo "NOW $(date '+%F %T %Z')"
 cd "$RUN" 2>/dev/null || { echo "ALERT NORUN $RUN"; exit 0; }
 SR=Initialization/initialization_simple_relax
@@ -171,12 +176,29 @@ for d in $S/base_*/rho_* $S/extra_*/rho_*; do
   read last r10 <<< "$(awk '/Run time/{run=1;hdr=1;next} run&&hdr{hdr=0;next} run&&NF>5{n++;v[n]=$NF} END{s=0;k=0;for(i=n;i>n-10&&i>0;i--){s+=v[i];k++}; printf "%.1f %.1f", v[n], (k?s/k:0)}' $d/out.cgyro.timing 2>/dev/null)"
   age=$(( (now - $(stat -c %Y $d/out.cgyro.time 2>/dev/null || echo $now)) / 60 ))
   ex=$(grep -c EXIT $d/out.cgyro.info 2>/dev/null); ex=${ex:-0}; bud=$([ -f $d/mitim_budget.tag ] && echo 1 || echo 0); stp=$([ -f $d/mitim_stop ] && echo 1 || echo 0)
-  st=run; grep -qs '^ERROR' $d/out.cgyro.info && st=error; [ -f $d/mitim_abort.tag ] && st=abort; [ -f $d/mitim_discard.tag ] && st=discarded
-  [ "$ex" -gt 0 ] && st=exit; [ "$bud" = 1 ] && st=stopped:$(awk '{print $1;exit}' $d/mitim_budget.tag); [ $st != run ] && nfin=$((nfin+1))
+  st=run; [ -f $d/out.cgyro.time ] || st=wait; grep -qs '^ERROR' $d/out.cgyro.info && st=error; [ -f $d/mitim_abort.tag ] && st=abort; [ -f $d/mitim_discard.tag ] && st=discarded
+  [ "$ex" -gt 0 ] && st=exit; [ "$bud" = 1 ] && st=stopped:$(awk '{print $1;exit}' $d/mitim_budget.tag); case $st in run|wait) ;; *) nfin=$((nfin+1));; esac
   end=$(awk '{print $2}' $d/.mitim_t_end 2>/dev/null); [ -n "$end" ] || end=$(awk -v a="$t0" -v b="$mx" 'BEGIN{printf "%.0f",a+b}')
   end=$(awk -v e="$end" 'BEGIN{printf "%.0f",e}'); gd=$(cut -d' ' -f3- $d/mitim_guard.status 2>/dev/null | tr ' ' ',')
-  echo "RHO $kind $(basename $d) roa=$roa t=$t end=$end dt=$dt s_acs=$last s_acs10=$r10 age_min=$age st=$st stopreq=$stp guard=${gd:--}"
+  # all-zero bin.cgyro.ky_cflux outputs (raw file; record = n_n*n_species*n_field from out.cgyro.grids x moments from the size)
+  z=$(python3 -c '
+import sys,os,array
+d=sys.argv[1]
+try:
+    g=open(d+"/out.cgyro.grids").read().split(); b=int(g[0])*int(g[1])*int(g[2])
+    nt0=sum(1 for _ in open(d+"/out.cgyro.time")); n4=os.path.getsize(d+"/bin.cgyro.ky_cflux")//4
+    L=b*max(1,round(n4/(b*nt0))); nt=min(nt0,n4//L)
+    a=array.array("f"); a.frombytes(open(d+"/bin.cgyro.ky_cflux","rb").read(nt*L*4))
+    print(sum(1 for i in range(nt) if not any(a[i*L:(i+1)*L])))
+except Exception: print("?")' "$d" 2>/dev/null)
+  echo "RHO $kind $(basename $d) roa=$roa t=$t end=$end dt=$dt s_acs=$last s_acs10=$r10 age_min=$age st=$st stopreq=$stp z=${z:-?} guard=${gd:--}"
   case $st in error|abort) [ "$kind" != "${kind#base}" ] && echo "ALERT $(echo $st | tr a-z A-Z) $(basename $d) t=$t";; esac
+  # launched (.mitim_run_started exists only while a launch is alive) but no output step after INIT_MIN minutes
+  if [ $st = wait ] && [ -f $d/.mitim_run_started ]; then ia=$(( (now - $(stat -c %Y $d/.mitim_run_started)) / 60 )); [ $ia -gt $INIT_MIN ] && echo "ALERT INITSTALL $(basename $d) init_min=$ia"; fi
+  # a main radius set to run past the MAX_TIME the user asked for (a namelist change that did not take)
+  case "$cur" in Execution*) [ "$MAX_END" -gt 0 ] && [ "$kind" != "${kind#base}" ] && [ "${end:-0}" -gt "$MAX_END" ] && echo "ALERT MAXTIME $(basename $d) end=$end";; esac
+  # the cost guard stopped a main radius early, possibly still in its overshoot (§5.1)
+  case $st in stopped:GUARD*) [ "$kind" != "${kind#base}" ] && [ "${t:-0}" -lt "$GUARD_EARLY" ] && echo "ALERT GUARDEARLY $(basename $d) t=$t";; esac
   if [ $st = run ] && [ "$kind" != "${kind#base}" ]; then
     [ "$age" -gt "$STALL" ] && echo "ALERT STALL $(basename $d) age=${age}min t=$t"
     [ "${t:-0}" -gt $(( ${end:-0} + 25 )) ] && echo "ALERT OVERRUN $(basename $d) t=$t end=$end"
@@ -203,6 +225,12 @@ exit 0   # keep last: a trailing `[ test ] && echo ALERT` that fails would make 
 - **Time step.** `dt` is column 4 of `out.cgyro.time` (columns: time, total_error, rk_error, delta_t), the adaptive step.
 - **Submit mode.** The scratch may live on another host than the driver, or be missing until the element starts. Probe it there with a second command inside the same ssh (hop), or report `SCRATCH unknown` progress from `squeue` only.
 - **Driver on a Mac.** macOS `stat` differs (`stat -f %m`); clusters are Linux.
+- **Zero rows.** `z` counts outputs whose `bin.cgyro.ky_cflux` record is all zero in the raw file (seen intermittently on large grids, with `ky_flux` and the fields normal). MITIM's reader now takes those rows from `bin.cgyro.ky_flux` (warning `bin.cgyro.ky_cflux is all zero at N of M outputs`), so averages are not biased; `z` is for the owner rule R3 (§5.1) and for spotting a bad node. `?` = not readable yet.
+- **`st=wait`** = launched or pending, no `out.cgyro.time` yet; not counted as finished.
+- **Alerts added from a long campaign** (each re-fires every poll: ack it with the reason, remove the ack when it expires):
+  - `INITSTALL`: a launch is alive (`.mitim_run_started`) but wrote no output step in INIT_MIN minutes. In submit mode MITIM's stall rescue fires only at `stall_init_kill_seconds` (1800 s); say so to the user early, before the single resubmit is spent (§5.2).
+  - `MAXTIME`: a main BO radius will run to `end` > MAX_END (the user changed MAX_TIME and expects at most that). The staged change did not take: tell the user; never edit the namelist yourself. Read `end` from scratch, never from the local `input.cgyro_<rho>` copies (they can predate `extraOptions`).
+  - `GUARDEARLY`: the cost guard stopped a main radius at t < GUARD_EARLY, possibly inside its overshoot. Report it with the trace (§5.1 step 5); the guard is the user's setting, do not touch it.
 - **Several runs.** The watcher's signature is the concatenation of the per-run `SIG` lines; `ack` patterns include the run label.
   Digests and log lines name the run. Actions (stops, holds) are always per run and per radius.
 
@@ -232,7 +260,7 @@ done
   that treats a non-zero probe exit as an ssh failure went blind for an hour on a probe whose last line was a failed `[ ] && echo`.
 - `ack` holds one pattern per line, e.g. `ALERT SLOW rho_0.7688 `, for alerts you decided to live with; the watcher matches them as fixed strings (`grep -F`), so end the pattern with a space to avoid matching `rho_0.76885`. Remove the pattern when the reason expires.
 - **Cadence.**
-  - Default 30 min, never below 20 min, except that a 2-5 min watch is fine while waiting for a known boundary: an evaluation finishing, or a stop taking effect.
+  - Default 30 min. Shorter only for a reason, then back to 30: 15 min while a radius trends toward a decision (cost rising, a rule about to trigger, an evaluation closing); 10 min timed to the radius' restart writes while a planned stop approaches (the request must land just after the write BEFORE the target one, §5.1); 2-5 min only while waiting for a known boundary (an evaluation finishing, a stop taking effect).
   - One ssh per poll, reusing the ControlMaster, on the compute-node alias if the user keeps one (not a login node).
   - `ssh -o BatchMode=yes` so an expired certificate fails fast instead of prompting.
   - If ssh fails with "Permission denied (publickey)", the certificate probably expired (some sites issue 24 h ssh certificates). Ask the user to refresh it and log `WAITING FOR USER`.
@@ -288,7 +316,7 @@ guard covers: read its status, and use §5.1 only for what the guard does not ju
 needs python3 on the compute node (without it nothing is stopped) and is not available in the batched multi-plasma dispatch.
 
 **Stop rule. Act (autonomy standard) only if ALL five hold; otherwise wait, or ask:**
-(A user may also enable the opt-in direction-only rule below; it replaces K1 and K4 for the radii it names.)
+(A user may also enable the opt-in direction-only rule below, which replaces K1 and K4 for the radii it names, and the owner rules R1-R3 after it.)
 - **K1, past its transient.**
   - t >= WATCH_T (200 a/cs in the documented runs) AND flat over the trailing window W = max(80 a/cs, 30% of the trace):
     - the first-half and second-half means of each dominant energy flux (Qi, Qe) agree to ~20%;
@@ -318,15 +346,59 @@ production points), stop a radius that meets ALL of:
 Log it as a direction-only stop with flux/target, t, dt and cost; the record must say the average is a transient. Ask before applying
 it to a radius the user did not name, to a production point, or to a later evaluation than agreed.
 
+**Owner rules (opt-in at intake, OFF by default).** Rules a run owner wrote for a days-long campaign and a watcher applied for
+weeks. Enable only the ones the user names, for the radii and evaluations named, and copy them into `agent_state.md`.
+- **R1, stationarity window (tightens K1).** No graceful stop under K1-K5 unless the last W_STAT a/cs (160 was used) of the trace pass: the
+  second-half / first-half mean ratio of Qi and Qe within 1 +/- 0.2, |slope x W_STAT / mean| < 0.2, and the run's own averaging verdict
+  `ok`/`ok2` (`howard_gkav`; for `fixed` the two tests alone). A trace shorter than W_STAT fails; never shorten the window. On the host:
+  ```python
+  import numpy as np
+  from mitim_tools.gacode_tools.utils.CGYROutils import CGYROoutput
+  W = 160.0                                        # W_STAT, a/cs
+  o = CGYROoutput('<scratch>/base_cgyro/rho_X', minimal=True, averaging={'method': '<the run read method>'})
+  t = np.asarray(o.t)
+  ok = t[-1] - t[0] >= W
+  for ch in ('Qi', 'Qe'):
+      y = np.asarray(getattr(o, ch))
+      tw, yw = t[t >= t[-1] - W], y[t >= t[-1] - W]
+      h = len(yw) // 2
+      ratio = yw[h:].mean() / yw[:h].mean()                  # second half over first half
+      drift = np.polyfit(tw, yw, 1)[0] * W / yw.mean()       # linear-fit change over W, relative to the mean
+      ok = ok and abs(ratio - 1) <= 0.2 and abs(drift) < 0.2
+      print(f'{ch}: ratio={ratio:.2f} drift={drift:.2f} mean={yw.mean():.3g}')
+  print('flag', o.averaging.flag, 'window', o.averaging.t_start, o.averaging.t_end)
+  print('R1 PASS' if ok and o.averaging.flag in ('ok', 'ok2', 'fixed') else 'R1 FAIL')
+  ```
+- **R2, wall-clock cap (adds a stop trigger for the radii named; K5 must hold).** Each named radius gets CAP_H hours (24 was used) counted from
+  its FIRST start in the evaluation: record that time in `agent_state.md` when the probe first shows it `st=run`. A rescue, requeue or
+  continuation does not reset it (`.mitim_run_started` is re-touched at every launch, so never re-read it later). If
+  `now + (end - t) x s_acs10` does not fit before CAP_H - 1 h, stop at the last restart write that lands >= 1 h before the cap: the
+  watchdog stops at the first restart write AFTER it sees `mitim_stop`, so write the request right after the write before that one
+  (10 min polls timed to the writes). Check R1 first and stop earlier if it passes. A cap stop may end a non-stationary radius: log it
+  with flux/target, t and cost, and say the average may be a transient.
+- **R3, zero-row exclusion.** A radius with more than Z_MAX (1% was used) all-zero `ky_cflux` rows (probe `z`) is excluded from
+  autonomous K1-K5/R1 stops: ask instead. This is a check on the raw files; MITIM itself now reads those rows from `ky_flux`. Ask the
+  owner two details once: whether R3 also blocks an R2 cap stop (one owner let cap stops proceed, logging the count), and whether the
+  denominator is the whole trace or the W_STAT window.
+
 **Stop mechanics (on the driver host, env loaded):**
 ```bash
-mitim_kill_cgyro <run>                              # status table: rho as printed, t, ends at, last write, status
+mitim_kill_cgyro <run> --status                     # READ-ONLY status table: rho as printed, t, ends at, last write, status
 mitim_kill_cgyro <run> --rho <rho as printed> --yes
+mitim_kill_cgyro <run> --rho <rho as printed> --cancel   # withdraw a mistaken request at once
 # if the console script is not installed in that env:
 python3 -c 'import sys; from mitim_tools.gacode_tools.scripts import kill_cgyro as k; sys.argv=["mitim_kill_cgyro","<run>","--rho","<rho>","--yes"]; k.main()'
 ```
 How it works:
-- `--rho` takes several radii (each matched within 5e-3 of a printed rho), `--all` stops every running main radius, and with no flag the command only prints the status table. It lists and stops main (`base_*`) radii only, never extra cases. It warns when `out.cgyro.time` has not been written for > 30 min: a dead launch ignores the stop.
+- `--rho` takes several radii (each matched within 5e-3 of a printed rho), `--all` stops every running main radius, and with no flag the command only prints the status table. `--status` does the same but refuses (exit 2, nothing read or written) when combined with `--rho`, `--all`, `--yes` or `--cancel`.
+- **Process rules (after a real incident).** Status checks go ONLY through `mitim_kill_cgyro <run> --status`. Never derive a check from a stop command or script: a check made by sed-stripping `--rho`/`--yes` from a stop wrapper failed to strip them and wrote a real request. Log the pre-action line (§2.1) before every stop.
+- **Cancel.** `--cancel` removes `mitim_stop` and reports per radius: no request pending, already stopped (`mitim_budget.tag`: too late), or removed. The watchdog samples the file once per ~20 s pass (longer while the cost guard runs, up to ~80 s) and, once it has seen it, waits for the next restart write without looking again, leaving no trace until the tag. So a removal can beat it, but only the next restart write tells: the tag advanced and no `mitim_budget.tag` = the cancel held. With the cost guard on there is an earlier tell: a watchdog that has seen the request stops refreshing `mitim_guard.status` (every 2 min otherwise), so a status line newer than the cancel by > 2 min means it held. Log the cancel and the verdict.
+- **Driver inside a SLURM allocation.** When the driver runs on a compute node inside its own job (bash / in-allocation mode), run the CLI there as a step of that job, the same recipe for `--status`, stops and cancels (only the flags change):
+  ```bash
+  DRV=$(squeue -h -u $USER -n <driver job name> -t R -o %i | head -1)
+  srun --jobid=$DRV --overlap -n1 -c1 --mem=8G bash -c '<env setup, e.g. source <env>/setup_env.sh>; mitim_kill_cgyro <run> --status' < /dev/null
+  ```
+  `--overlap` shares the driver's resources and starts at once; no hand-written per-stop scripts. It lists and stops main (`base_*`) radii only, never extra cases. It warns when `out.cgyro.time` has not been written for > 30 min: a dead launch ignores the stop.
 - **Check the restart interval first.** Unless RESTART_STEP is set in `extraOptions`, MITIM keeps the controls value only if it divides n_outputs = floor(nint(MAX_TIME/DELTA_T)/PRINT_STEP); otherwise RESTART_STEP = n_outputs, i.e. ONE restart at the very end (driver log `[preprocess] RESTART_STEP set to ...`). Then a graceful stop waits until the natural end, and a dead launch has no checkpoint to resume from. Interval in a/cs = RESTART_STEP x PRINT_STEP x DELTA_T, from the radius' `input.cgyro`.
 - The command writes `mitim_stop` into the radius folder. The watchdog wrapped around every CGYRO launch sees it within ~20 s and waits for the NEXT restart write, which comes up to RESTART_STEP a/cs later; at 300 s per a/cs that is hours. It then writes `mitim_budget.tag` and terminates that radius only.
 - The completion gate counts EXIT or `mitim_budget.tag` as finished, so fluxes are averaged over the trace so far, the radius still serves as a warm-start parent, and harvest records `budget_stop=1`.
@@ -423,7 +495,14 @@ d   = |turb + neoc - tar| / sqrt(std_turb^2 + std_neoc^2 + std_tar^2)
 ```
 Ricci is normalized by the uncertainties: a 1% mismatch can fail it and a large one on a noisy cell can pass. Say which cells dominate.
 
-### 6.3 Plots (only when asked, never block on them)
+### 6.3 Interim figure
+At the end of each evaluation (and when the user asks for a status picture) send three existing tabs of `mitim_plot_portals <run> --complete --save <dir>` (run with `MPLBACKEND=Agg`, `--noshow`), unchanged, with no new plotting code:
+1. `PORTALS_Metrics`: profiles, gradients and fluxes vs rho, and the convergence column (residuals, Ricci). Is the run converging?
+2. `CGYRO_near_best`: per radius, the gradients of the evaluations near the best one and their Qe, Qi, Ge traces back to back with window +/- 2 sigma and target, plus a cost row (wall s per a/cs). Do neighbouring evaluations agree, and which radius is expensive?
+3. `CGYRO_live_ev_<N>`: the evaluation in flight per radius, traces with running window and target, cost and time to MAX_TIME. Can the next point be trusted, and when does it end?
+Pick the files by name, not by their number prefix (the numbering shifts with the tabs present). The live tab needs the run's scratch: when the driver runs on the cluster, the laptop cannot fetch it (the run records its machine as local), so run the plot where the scratch is readable (inside the driver's allocation with the srun recipe of §5, or on a node that mounts the scratch) and copy back only the three PNGs. Put the status line (evaluation, radii done, slowest radius, ETA, any action taken) in the message that carries the figures. A tab that fails to draw is reported, never retried in a loop.
+
+### 6.4 Plots (only when asked, never block on them)
 - `mitim_plot_portals <run> --complete --save` with `MPLBACKEND=Agg` on the host. It has a "CGYRO live" tab (traces, window, target, s per a/cs, ETA) and writes to `<run>/figures_plotting_save/`.
 - From the laptop, `mitim_plot_portals <run> --remote <machine> --remote_minimal`.
 - For raw traces use `CGYROoutput(folder, suffix=...)` directly. `mitim_plot_cgyro <folder>` reads a folder as one unlabeled radius (`--suffixes`, `--minimal`, `--save`, `--noshow`), but its `--averaging` defaults to `howard_gkav`, not the run's method, and it ends in an interactive `embed()`, so it is unfit for unattended use.
@@ -455,7 +534,7 @@ Ricci is normalized by the uncertainties: a 1% mismatch can fail it and a large 
   | `bin.cgyro.restart` | restart file |
   | `.mitim_t0` | simulated time this launch started from |
   | `.mitim_t_end` | `<job> <t_end>`: the time this submission must reach (requeue trim, in-link continuation) |
-  | `mitim_stop` | stop request; deleted at the start of every launch, so a request made while the job pends is lost |
+  | `mitim_stop` | stop request; deleted at the start of every launch, so a request made while the job pends is lost; the watchdog does not delete it after acting, and once seen it is not re-checked (`--cancel`, §5.1) |
   | `mitim_budget.tag` | radius stopped on purpose, counts as finished; first word: `STOP` (mitim_stop / `mitim_kill_cgyro`), `BUDGET` (load_balance wall_budget), `GUARD` (cost guard; `reason=cash_karp_abort` for an accepted abort) |
   | `mitim_abort.tag` | Cash-Karp abort the guard did not accept: the radius is held, never continued as is |
   | `mitim_discard.tag` | extra case stopped below min_time, thrown away |

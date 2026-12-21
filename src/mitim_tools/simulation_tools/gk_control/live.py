@@ -165,6 +165,43 @@ def request_stop(machine_settings, folder_execution, pairs, note="mitim_kill_cgy
         job.close()
 
 
+def cancel_stop(machine_settings, folder_execution, pairs):
+    '''
+    Withdraw the stop request of each (subfolder, rho) in pairs by removing its mitim_stop. This cannot undo
+    a request the watchdog already saw: it samples mitim_stop once per ~20 s pass (templates/gk_control/
+    cgyro_watchdog.sh), then waits for the next restart write without looking at the file again, and leaves
+    no trace of having seen it until mitim_budget.tag. Returns {(subfolder, rho): {'removed', 'age_s', 'budget'}},
+    'age_s' the request's age from its mtime against this machine's clock (None if unknown).
+    '''
+    job = FARMINGtools.mitim_job(Path.cwd())
+    job.machineSettings = machine_settings
+    job.connect()
+    out = {}
+    try:
+        for sub, rho in pairs:
+            folder = f"{folder_execution}/{sub}/{SIMtools.rho_folder(rho)}"
+            stop, budget = f"{folder}/{markers.STOP_REQUEST}", f"{folder}/{markers.BUDGET_TAG}"
+            fs = os if job.sftp is None else job.sftp
+            try:
+                age = time.time() - fs.stat(stop).st_mtime
+            except OSError:
+                age = None
+            removed = age is not None
+            if removed:
+                fs.remove(stop)   # a failure here raises: never report a request as withdrawn when it is not
+            try:
+                fs.stat(budget)
+                has_budget = True
+            except OSError:
+                has_budget = False
+            out[(sub, rho)] = {"removed": removed, "age_s": age, "budget": has_budget}
+            if removed:
+                print(f"\t- Stop request withdrawn for {sub}/rho_{rho:.4f} ({machine_settings['machine']}:{stop})")
+    finally:
+        job.close()
+    return out
+
+
 def _read_live_scalars(folder, rho):
     '''PRINT_STEP, DELTA_T and MAX_TIME from input.cgyro, simulated time at launch (.mitim_t0) and the EXIT line of out.cgyro.info.'''
     out = {}

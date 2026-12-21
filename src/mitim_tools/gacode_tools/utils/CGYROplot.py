@@ -1092,6 +1092,20 @@ def select_near_evaluations(gradients_per_iter, anchor, rel_tol=0.10, min_evals=
     return sorted(ranked[:n]), dist
 
 
+def _cost_per_acs(out):
+    '''(t, wall s per 1 a/cs) of each output interval of a CGYRO output: the TOTAL column of out.cgyro.timing (one row
+    per print interval) over the simulated time that interval covered; None without timing.'''
+    total = getattr(out, "timing_total", None) if out is not None else None
+    t = getattr(out, "t", None) if out is not None else None
+    if total is None or t is None or len(total) == 0 or len(t) < 2:
+        return None
+    n = min(len(total), len(t) - 1)
+    dt = np.diff(np.asarray(t, dtype=float))[-n:]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cost = np.where(dt > 0, np.asarray(total[-n:], dtype=float) / dt, np.nan)
+    return np.asarray(t, dtype=float)[-n:], cost
+
+
 def plot_time_traces_near(
     fn,
     fn_color_start,
@@ -1113,7 +1127,8 @@ def plot_time_traces_near(
     gradient from the anchor's, g - g_anchor (absolute, not relative: a/Lne can sit near zero), at
     the middle of each evaluation's segment. Flux rows: raw trace, window mean and +/- 2 sigma box
     as in the per-radius trace tabs, and the anchor's turbulence-only target (target - neoclassical)
-    as the red dashed line.
+    as the red dashed line. Bottom row: wall-clock cost, wall s per 1 a/cs of each output interval
+    (TOTAL of out.cgyro.timing / simulated time between outputs), one y axis shared by all radii.
 
     `gradients_per_iter` = {evaluation: {label: per-rho array}}, e.g. {"$a/L_{Te}$": ...}.
     '''
@@ -1127,9 +1142,10 @@ def plot_time_traces_near(
     ga = grads[anchor]
 
     fig = fn.add_figure(label=f"CGYRO near {anchor_label}", tab_color=fn_color_start)
-    axs = fig.subplots(nrows=1 + len(_CHANNELS), ncols=len(rhos), squeeze=False, sharex='col',
-                       gridspec_kw={"hspace": 0.12, "wspace": 0.28})
-    fig.set_size_inches(max(9.0, 3.4 * len(rhos)), 10.0)
+    axs = fig.subplots(nrows=2 + len(_CHANNELS), ncols=len(rhos), squeeze=False, sharex='col',
+                       gridspec_kw={"hspace": 0.12, "wspace": 0.28, "height_ratios": [1.0] * (1 + len(_CHANNELS)) + [0.6]})
+    fig.set_size_inches(max(9.0, 3.4 * len(rhos)), 12.0)
+    wall_peaks = []
     fig.suptitle(
         f"CGYRO near {anchor_label} (ev{anchor}): ev{', ev'.join(str(it) for it in selected)} back to back — "
         f"gradients within {100.0 * max(dist[it] for it in selected):.1f}% of ev{anchor}",
@@ -1177,13 +1193,30 @@ def plot_time_traces_near(
                 ax.set_ylabel(ylabel)
             GRAPHICStools.addDenseAxis(ax)
 
-        for row_idx in range(1 + len(_CHANNELS)):
+        ax = axs[-1, r_idx]
+        for it in present:
+            cost = _cost_per_acs(pick_output_for_rho(cache[it], rho, r_idx))
+            if cost is not None:
+                ax.plot(cost[0] + offsets[it], cost[1], color=color_for(it), lw=0.8)
+                wall_peaks.append(float(np.nanmax(cost[1])))
+        if r_idx == 0:
+            ax.set_ylabel("wall s / 1 $a/c_s$")
+        GRAPHICStools.addDenseAxis(ax)
+
+        for row_idx in range(2 + len(_CHANNELS)):
             for x0, _ in spans.values():
                 if x0 > 0.0:
                     axs[row_idx, r_idx].axvline(x0, color='gray', ls=':', lw=0.8, zorder=1)
         axs[0, r_idx].set_xlim(-0.02 * x_end, x_end * 1.02)
         axs[-1, r_idx].set_xlabel("cumulative $t \\, c_s/a$ (evaluations shown)")
         GRAPHICStools.addDenseAxis(axs[0, r_idx])
+
+    # One shared y axis for the cost row, as in the live tab: the cost per a/cs is compared between radii
+    if wall_peaks:
+        for c, ax in enumerate(axs[-1]):
+            ax.set_ylim(0, 1.1 * max(wall_peaks))
+            if c > 0:
+                ax.tick_params(labelleft=False)
 
     # One legend strip under the title: every column carries the same symbols
     fig.legend(

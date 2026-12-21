@@ -9,8 +9,10 @@ from mitim_tools.misc_tools.LOGtools import printMsg as print
 Stop radii of the CGYRO evaluation a PORTALS run is waiting on, keeping what they simulated.
 
 e.g.	mitim_kill_cgyro <portals_folder>                 # status only
+	mitim_kill_cgyro <portals_folder> --status        # status only, refusing any stop or cancel flag
 	mitim_kill_cgyro <portals_folder> --rho 0.8334    # stop that radius
 	mitim_kill_cgyro <portals_folder> --all           # stop every radius still running
+	mitim_kill_cgyro <portals_folder> --rho 0.8334 --cancel   # withdraw a stop request (see live.cancel_stop)
 
 Each stopped radius ends at its next restart write (so later iterations can warm-start from it),
 is accepted as finished (mitim_budget.tag), and its fluxes are averaged over the simulated trace.
@@ -25,7 +27,14 @@ def main():
     parser.add_argument("--rho", type=float, nargs="*", default=None, help="Radii to stop (as printed in the status table)")
     parser.add_argument("--all", action="store_true", help="Stop every radius still running")
     parser.add_argument("--yes", action="store_true", help="Do not ask for confirmation")
+    parser.add_argument("--status", action="store_true", help="Read-only status table; refused with --rho/--all/--yes/--cancel")
+    parser.add_argument("--cancel", action="store_true", help="Withdraw the stop request of --rho/--all radii (removes mitim_stop)")
     args = parser.parse_args()
+    # checked before any I/O: a status check must never be able to write a stop request
+    if args.status and (args.rho is not None or args.all or args.yes or args.cancel):
+        parser.error("--status is read-only and cannot be combined with --rho, --all, --yes or --cancel")
+    if args.cancel and args.rho is None and not args.all:
+        parser.error("--cancel needs --rho or --all")
 
     run = live.locate_running_cgyro(Path(args.folder).expanduser().resolve())
     if run is None:
@@ -39,6 +48,11 @@ def main():
         state = live.live_radii_state(run["machine_settings"], run["folder_execution"], pairs, tmp)
     running = [key for key, st in state.items() if not (st["exit"] or st["budget"] or st["discard"])]
     _print_status(state)
+    if args.status:
+        return
+    if args.cancel:
+        _cancel(run, pairs, state, args)
+        return
 
     if args.all:
         targets = running
@@ -63,6 +77,31 @@ def main():
         return
     live.request_stop(run["machine_settings"], run["folder_execution"], targets)
     print("The watchdog picks the request up within ~20 s and stops each radius right after its next restart write (RESTART_STEP)")
+
+
+def _cancel(run, pairs, state, args):
+    '''Remove mitim_stop of the radii asked for (--all: every radius with a pending request) and say, per radius, whether it may be too late.'''
+    if args.all:
+        targets = [key for key, st in state.items() if st["stop_requested"]]
+    else:
+        targets = [_match(rho, pairs) for rho in args.rho]
+        if any(t is None for t in targets):
+            return
+    if not targets:
+        print("No stop request pending")
+        return
+    result = live.cancel_stop(run["machine_settings"], run["folder_execution"], targets)
+    for key in targets:
+        r = result[key]
+        if not r["removed"]:
+            print(f"\t- rho={key[1]:.4f}: no stop request pending")
+        elif r["budget"]:
+            print(f"\t- rho={key[1]:.4f}: request removed, but the radius was already stopped (mitim_budget.tag): too late", typeMsg="w")
+        else:
+            age = f"{r['age_s']:.0f} s old" if r["age_s"] is not None else "of unknown age"
+            print(f"\t- rho={key[1]:.4f}: request removed ({age}). The watchdog checks for it every ~20 s (longer while the cost guard runs) "
+                  "and, once it has seen it, stops at the next restart write without checking again: the cancel held only if "
+                  "no mitim_budget.tag appears after that write", typeMsg="w")
 
 
 def _match(rho, pairs, tol=5e-3):

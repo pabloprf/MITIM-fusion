@@ -170,6 +170,82 @@ def test_normal_end_is_fast_and_keeps_rc():
     print("PASS test_normal_end_is_fast_and_keeps_rc")
 
 
+def _fake_bash_run(root):
+    '''A bash-mode PORTALS run with one finished (0.6673) and one running (RHO) radius; returns its scratch.'''
+    scratch = root / "scratch"
+    (root / "namelist.portals.yaml").write_text(
+        "transport:\n  evaluator_instance_attributes:\n    turbulence_model: cgyro\n  options:\n    cgyro:\n      read: {}\n")
+    tmp = root / "Execution" / "Evaluation.3" / "transport_simulation_folder" / "tmp_cgyro"
+    for rho, info in ((0.6673, "EXIT: (CGYRO) Reached MAX_TIME\n"), (RHO, "")):
+        (tmp / "base_cgyro" / f"rho_{rho:.4f}").mkdir(parents=True)
+        r = scratch / "base_cgyro" / f"rho_{rho:.4f}"
+        r.mkdir(parents=True)
+        (r / "input.cgyro").write_text("MAX_TIME=4.25000E+02\nPRINT_STEP=100\n")
+        (r / ".mitim_t0").write_text("25\n")
+        (r / "out.cgyro.info").write_text(info)
+        (r / "out.cgyro.time").write_text("".join(f"{t}.0 0.0\n" for t in range(26, 187)))
+    (tmp / "mitim_bash.src").write_text(f"cd {scratch}\n")
+    return scratch
+
+
+def _cli(*argv):
+    '''Run mitim_kill_cgyro with argv; returns (stdout, exit code: None when main() returned).'''
+    out = io.StringIO()
+    code = None
+    with mock.patch.object(sys, "argv", ["mitim_kill_cgyro", *argv]), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            kill_cgyro.main()
+        except SystemExit as e:
+            code = e.code
+    return out.getvalue(), code
+
+
+def test_status_is_read_only():
+    '''--status prints the table and returns; combined with any stop or cancel flag it is refused
+    before anything is read or written (the guard against a status check derived from a stop command).'''
+    root = Path(tempfile.mkdtemp())
+    try:
+        scratch = _fake_bash_run(root)
+        stop = scratch / "base_cgyro" / f"rho_{RHO:.4f}" / "mitim_stop"
+        text, code = _cli(str(root), "--status")
+        assert code is None and f"{RHO:8.4f}" in text and "running" in text, text
+        assert not stop.exists()
+        for extra in (["--rho", str(RHO)], ["--all"], ["--yes"], ["--cancel"], ["--rho"]):
+            text, code = _cli(str(root), "--status", *extra)
+            assert code not in (None, 0), (extra, code)
+            assert not stop.exists(), f"--status {extra} wrote a stop request"
+        # --cancel alone has no radius to act on
+        _, code = _cli(str(root), "--cancel")
+        assert code not in (None, 0), code
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("PASS test_status_is_read_only")
+
+
+def test_cancel_withdraws_request():
+    '''--cancel removes a pending mitim_stop and warns that a request the watchdog already saw still
+    stops the radius; on a radius already stopped (budget tag) it says it is too late.'''
+    root = Path(tempfile.mkdtemp())
+    try:
+        scratch = _fake_bash_run(root)
+        rdir = scratch / "base_cgyro" / f"rho_{RHO:.4f}"
+        _cli(str(root), "--rho", str(RHO), "--yes")
+        assert (rdir / "mitim_stop").exists()
+        text, code = _cli(str(root), "--rho", str(RHO), "--cancel")
+        assert code is None and not (rdir / "mitim_stop").exists(), text
+        assert "request removed" in text and "next restart write" in text, text
+        text, _ = _cli(str(root), "--all", "--cancel")
+        assert "No stop request pending" in text, text
+        # the request already acted on: removing the file changes nothing, and the CLI says so
+        (rdir / "mitim_stop").write_text("test\n")
+        (rdir / "mitim_budget.tag").write_text("STOP t=180\n")
+        text, _ = _cli(str(root), "--all", "--cancel")
+        assert not (rdir / "mitim_stop").exists() and "too late" in text, text
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("PASS test_cancel_withdraws_request")
+
+
 def test_cli_on_bash_mode_run():
     '''mitim_kill_cgyro on a fake bash-mode PORTALS run: finds the scratch from the staged script,
     reports each radius, and drops mitim_stop only where asked and only in running radii.'''
@@ -217,6 +293,8 @@ def test_cli_on_bash_mode_run():
 if __name__ == "__main__":
     test_normal_end_is_fast_and_keeps_rc()
     test_cli_on_bash_mode_run()
+    test_status_is_read_only()
+    test_cancel_withdraws_request()
     test_howard_on_short_stopped_trace()
     test_main_radius_stopped_on_request()
     test_extra_below_min_time_discarded()
