@@ -99,9 +99,9 @@ def _cancel(run, pairs, state, args):
             print(f"\t- rho={key[1]:.4f}: request removed, but the radius was already stopped (mitim_budget.tag): too late", typeMsg="w")
         else:
             age = f"{r['age_s']:.0f} s old" if r["age_s"] is not None else "of unknown age"
-            print(f"\t- rho={key[1]:.4f}: request removed ({age}). The watchdog checks for it every ~20 s (longer while the cost guard runs) "
-                  "and, once it has seen it, stops at the next restart write without checking again: the cancel held only if "
-                  "no mitim_budget.tag appears after that write", typeMsg="w")
+            print(f"\t- rho={key[1]:.4f}: request removed ({age}). The watchdog re-checks every ~5 s while it waits for the restart "
+                  "write, so the cancel holds unless that write lands within those seconds (no mitim_budget.tag after it = held). "
+                  "Runs launched with an older MITIM stop at the next restart write once the request was seen", typeMsg="w")
 
 
 def _match(rho, pairs, tol=5e-3):
