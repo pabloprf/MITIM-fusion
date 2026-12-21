@@ -377,10 +377,11 @@ weeks. Enable only the ones the user names, for the radii and evaluations named,
   watchdog stops at the first restart write AFTER it sees `mitim_stop`, so write the request right after the write before that one
   (10 min polls timed to the writes). Check R1 first and stop earlier if it passes. A cap stop may end a non-stationary radius: log it
   with flux/target, t and cost, and say the average may be a transient.
-- **R3, zero-row exclusion.** A radius with more than Z_MAX (1% was used) all-zero `ky_cflux` rows (probe `z`) is excluded from
-  autonomous K1-K5/R1 stops: ask instead. This is a check on the raw files; MITIM itself now reads those rows from `ky_flux`. Ask the
-  owner two details once: whether R3 also blocks an R2 cap stop (one owner let cap stops proceed, logging the count), and whether the
-  denominator is the whole trace or the W_STAT window.
+- **R3, zero-row exclusion.** A radius with more than Z_MAX (1% was used) all-zero `ky_cflux` rows INSIDE the W_STAT window the
+  stop test judges (the last W_STAT a/cs) is excluded from autonomous K1-K5/R1 stops: ask instead. Probe `z` counts the whole trace,
+  so when `z` > 0 count the zero rows of the window before deciding; zeros earlier in the trace do not block. R3 never blocks an R2
+  cap stop (that stop is about the wall budget, not saturation): it proceeds, with the zero-row count in its log line. This is a
+  check on the raw files; MITIM itself now reads those rows from `ky_flux`.
 
 **Stop mechanics (on the driver host, env loaded):**
 ```bash
