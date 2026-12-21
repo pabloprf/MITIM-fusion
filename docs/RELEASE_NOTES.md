@@ -17,6 +17,11 @@ DESCRIPTION
     its target by more than `factor` times the heat-flux target are fitted with a standard deviation of `std_fraction` times their
     value, so an early excursion no longer biases the surrogate near the solution. On by default (`training_transform: null` turns it off). The default
     `yminymax_atleast` also goes from `[0,2]` to `[0,3]`, so radii with flat seed gradients get a range that reaches flux-matching.
+*   🩺 **PORTALS-CGYRO monitoring.** `mitim_kill_cgyro --status` is a read-only table that refuses any stop flag, and
+    `--cancel` withdraws a stop request, saying per radius whether it may already have been acted on. The "CGYRO near
+    best" tab of `mitim_plot_portals --complete` gains a cost row (wall s per a/cs). The `portals-cgyro` agent gets more
+    probe alerts, a recipe for stops from inside the driver's allocation, opt-in owner stop rules, and sends the Metrics,
+    near-best and live tabs at each evaluation end.
 
 
 ### Bug Fixes
