@@ -266,6 +266,7 @@ done
   - If ssh fails with "Permission denied (publickey)", the certificate probably expired (some sites issue 24 h ssh certificates). Ask the user to refresh it and log `WAITING FOR USER`.
 - **Fallback.** Also arm a heartbeat: a recurring CronCreate every ~3 h, "portals-cgyro heartbeat: is the watcher alive? re-arm if not". Recurring cron tasks expire after 7 days, so re-create it on day 6.
 - **Wake-up handling.** On every wake-up: read `snap.txt`, act (§5), update state/ack/log, then re-arm the watcher.
+- **Evaluation ends.** When a wake-up shows that an evaluation closed (its `fluxes_turb.json` appeared, or the next evaluation started), send the interim figure (§6.3) with its status line to the user's notification channel, once per evaluation; also whenever the user asks for a status picture. Never on ordinary polls.
 - **Digests.** A digest wake-up gets a 5-line status (§6.1) to the user's notification channel only if something is worth saying; otherwise just re-arm.
 - **Idle runs.** When the run has converged, or the user has stopped it, do not re-arm forever: log `watch stopped (<reason>)`, and propose ending the session.
 
