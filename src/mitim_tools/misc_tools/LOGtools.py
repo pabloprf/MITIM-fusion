@@ -460,7 +460,12 @@ Logger
 '''
 
 class Logger(object):
-    def __init__(self, logFile="logfile.log", DebugMode=0, writeAlsoTerminal=True):
+    def __init__(self, logFile="logfile.log", append=False, writeAlsoTerminal=True):
+        '''
+        append=True (a resumed run) keeps what the file holds and writes a separator; otherwise it is started anew.
+        The file is line-buffered, so it can be followed while the run goes (a fully buffered file stays empty
+        for hours when the run prints little, e.g. while it waits on long transport evaluations).
+        '''
         # Unwrap the thread-local proxy so Logger.terminal always points at the
         # real underlying stream.  Without this, Logger ↔ proxy ↔ HiddenPrints
         # ↔ Logger forms an infinite recursion cycle.
@@ -473,14 +478,13 @@ class Logger(object):
 
         print(f"- Creating log file: {logFile}")
 
-        if DebugMode == 0:
-            self._log = open(self.logFile, "w")
-            self._log.write(f"* New run ({currentime})\n")
+        # Without --cold a first launch also asks to append: there is nothing to resume yet
+        if append and os.path.exists(self.logFile) and os.path.getsize(self.logFile) > 0:
+            self._log = open(self.logFile, "a", buffering=1)
+            self._log.write(f"\n\n\t ~~~~~ Run resumed ({currentime}) ~~~~~ \n\n")
         else:
-            self._log = open(self.logFile, "a")
-            self._log.write(
-                f"\n\n\n\n\n\t ~~~~~ Run cold_started ({currentime})~~~~~ \n\n\n\n\n"
-            )
+            self._log = open(self.logFile, "w", buffering=1)
+            self._log.write(f"* New run ({currentime})\n")
 
     def write(self, message):
         if self.writeAlsoTerminal:

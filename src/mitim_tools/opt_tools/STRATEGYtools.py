@@ -494,7 +494,7 @@ class MITIM_BO:
 
             # Logger
             if not ENABLE_EMBED and write_log_file:
-                sys.stdout = LOGtools.Logger(logFile=self.folderOutputs / "optimization_log.txt", writeAlsoTerminal=True)
+                sys.stdout = LOGtools.Logger(logFile=self.folderOutputs / "optimization_log.txt", append=not self.cold_start, writeAlsoTerminal=True)
             elif not write_log_file:
                 # Without the Logger, prints flow straight to whatever fd was
                 # captured by the shell. Under slurm that fd is a FILE
@@ -882,6 +882,7 @@ class MITIM_BO:
             if self.hard_finish:
                 break
 
+        self.warn_best_on_bounds()
         self.save()
         
         # Finalize the evaluation
@@ -895,6 +896,19 @@ class MITIM_BO:
         print(  "******************************************  *       *  **   *   *   **************************************************")
         print(  "******************************************  *****   *   *   ****    **************************************************")
         print(  "**********************************************************************************************************************\n")
+
+    def warn_best_on_bounds(self):
+        '''
+        Warns (log and optimization_results.out) when the best evaluation (lowest metric of the stopping criteria)
+        has a DV on a bound of dvs_min/dvs_max: converged or not, the solution may lie beyond the bound.
+        '''
+        ibest = int(np.nanargmin(self.metric_per_evaluation))
+        x = dict(zip(self.bounds_orig, self.train_X[ibest]))
+        flagged = BOgraphics.dvs_on_bounds(x, self.bounds_orig)
+        if flagged:
+            print(BOgraphics.dvs_on_bounds_text(ibest, flagged), typeMsg="w")
+            self.optimization_results.addBoundWarning(ibest, flagged)
+        return flagged
 
     def prepare_for_save_MITIMBO(self, copyClass, lean=False):
         """
@@ -959,7 +973,7 @@ class MITIM_BO:
         so a run stopped by stagnating inputs is not written as converged. Without a verdict, stop == converged.
         '''
         self.convergence_verdict = None
-        stop, _ = self.optimization_options['convergence_options']['stopping_criteria'](self, parameters = self.optimization_options['convergence_options']['stopping_criteria_parameters'])
+        stop, self.metric_per_evaluation = self.optimization_options['convergence_options']['stopping_criteria'](self, parameters = self.optimization_options['convergence_options']['stopping_criteria_parameters'])
         self.converged = bool(stop if self.convergence_verdict is None else self.convergence_verdict)
         return bool(stop)
 

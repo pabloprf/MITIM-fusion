@@ -41,6 +41,19 @@ DESCRIPTION
     averages down; repeated `out.cgyro.time` rows are read once. The cost guard no longer stops a radius on a flux
     stretch shorter than `window` nor while its flux is still falling (saturation test now two-sided).
 
+*   🐛 **MDSplus fetchers no longer take real data for an absent signal.** When the server-side resample of a long raw
+    node fails (it raises, or returns a scalar), the DIII-D/C-Mod fetchers read the full record once and average it
+    locally instead of caching the signal as a "no data" miss; a cached miss now also records its reason.
+
+*   🐛 **Warning when the best evaluation sits on a DV bound.** At the end of an optimization (PORTALS included), a best
+    point with a DV within 1% of its range from `dvs_min`/`dvs_max` is reported in the log and in
+    `optimization_results.out`; `PORTALSanalyzer` repeats it on reading and `plotMetrics` marks that gradient with a red
+    open square. Such a point, converged or not, may be pinned by the bound rather than solved.
+
+*   🐛 **Optimization and MAESTRO logs survive a resume and can be followed live.** A run resumed without `--cold` (MAESTRO:
+    without `--coldstart`) appends to `Outputs/optimization_log.txt` (`maestro.log`) after a "Run resumed" line instead
+    of wiping it, and the log is line-buffered: before, it stayed empty until the run ended when the run printed little.
+
 ### Changes for developers (internal execution)
 
 *   🔎 **NEW CHANGE**, description

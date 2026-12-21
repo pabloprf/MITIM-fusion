@@ -153,6 +153,21 @@ class ChannelProfile:
 # General utilities
 # =============================================================================
 
+def block_average(y, max_points):
+    """1-D array averaged over consecutive blocks so that <= max_points remain (a trailing partial block is dropped)."""
+    k = int(np.ceil(y.size / max_points)) if max_points else 1
+    if k <= 1:
+        return y
+    n = k * (y.size // k)
+    return np.asarray(y[:n], float).reshape(-1, k).mean(axis=1)
+
+
+def resampled_may_have_failed(excp) -> bool:
+    """True for a server error of the resample itself (not an absent node or a dead connection)."""
+    low = str(excp).lower()
+    return any(k in low for k in ("resample", "tdiinvcladsc", "tdi"))
+
+
 def time_average(t, y, t0, t1, axis=-1):
     """Average `y` over the time window [t0, t1] (ms) along `axis`.
 
@@ -501,17 +516,16 @@ class MDSFetcher:
         self.n_from_server += 1                      # cache miss -> hitting the server
         try:
             source = self._assign(spec.strip())
-            self._server_reduce(mp)
-            data = np.atleast_1d(self._value("_s"))
+            data, time_ = self._read_reduced(spec, source, mp)
         except Exception as excp:              # a structured node path RAISES when the node is absent
             low = str(excp).lower()            # cache the miss ONLY for a definitive "node absent",
             if any(k in low for k in ("nnf", "nodata", "not found", "node not")):   # not a transient
                 self._cache_save_miss(spec, mp, name, str(excp)[:40])               # error (VPN/conn)
             raise ValueError(f"no data ({spec}): {str(excp)[:45]}")
-        if data.size <= 1:                     # scalar/empty => no usable trace
-            self._cache_save_miss(spec, mp, name, source)   # remember the miss
+        if data.size <= 1:                     # scalar/empty even in full => no usable trace
+            self._cache_save_miss(spec, mp, name, f"{source}: scalar or empty value")   # remember the miss
             raise ValueError(f"no data ({source})")
-        time_ = self._time(np.atleast_1d(self._value("dim_of(_s,0)")))
+        time_ = self._time(time_)
         sig = Signal(name, time_, data, units=self._safe_units(),
                      label=label or spec, source=source)
         self._cache_save(spec, mp, sig)
@@ -574,6 +588,27 @@ class MDSFetcher:
         raise ValueError(f"unknown signal '{spec}' for {type(self).__name__}: use one of "
                          f"{sorted(self.SIGNALS)} or a '\\TREE::NODE' spec")
 
+    def _read_reduced(self, spec: str, source: str, max_points: int):
+        """(data, time) of `_s`, resampled on the server to <= max_points.
+
+        The server resample fails on some long raw nodes (it raises, or returns a scalar): then the full
+        record is read and block-averaged here instead, so real data is never taken for an absent signal.
+        """
+        try:
+            resampled = self._server_reduce(max_points)
+            data = np.atleast_1d(self._value("_s"))
+        except Exception as excp:
+            if not resampled_may_have_failed(excp):
+                raise
+            resampled, data = True, np.empty(0)
+        if resampled and data.size <= 1:
+            print(f"  [MDS] #{self.shot}: server resample of '{source}' failed -> reading the full record, averaging it here")
+            self._assign(spec.strip())
+            data = np.atleast_1d(self._value("_s"))
+            time_ = np.atleast_1d(self._value("dim_of(_s,0)"))
+            return block_average(data, max_points), block_average(time_, max_points)
+        return data, np.atleast_1d(self._value("dim_of(_s,0)"))
+
     def _server_reduce(self, max_points: int):
         """Resample `_s` on the server to <= max_points (only if it is larger).
 
@@ -582,15 +617,17 @@ class MDSFetcher:
         server-side, so nothing big crosses the wire before the resample.
         """
         if not max_points:
-            return
+            return False
         n = self._ssize()
         if n <= max_points:
-            return
+            return False
         tmin = float(np.atleast_1d(self._value("minval(dim_of(_s))")).ravel()[0])
         tmax = float(np.atleast_1d(self._value("maxval(dim_of(_s))")).ravel()[0])
         if tmax > tmin:
             dt = (tmax - tmin) / max_points
             self.conn.get(f"_s = resample(_s,{tmin},{tmax},{dt})")
+            return True
+        return False
 
     # ---- disk cache ---------------------------------------------------------
     def _cache_path(self, spec: str, max_points: int, name: str) -> Path:

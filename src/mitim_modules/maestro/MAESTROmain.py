@@ -107,7 +107,7 @@ class maestro:
         # If terminal outputs, I also want to keep track of what has happened in a log file
         if terminal_outputs and overall_log_file and not ENABLE_EMBED:
             self.master_log_file = self.folder_output / "maestro.log"
-            sys.stdout = LOGtools.Logger(logFile=self.master_log_file, writeAlsoTerminal=True)
+            sys.stdout = LOGtools.Logger(logFile=self.master_log_file, append=not master_cold_start, writeAlsoTerminal=True)
         else:
             self.master_log_file = None
             

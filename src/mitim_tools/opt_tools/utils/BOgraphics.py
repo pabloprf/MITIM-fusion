@@ -1145,6 +1145,33 @@ class optimization_data:
         self.data.to_csv(self.file, index=False)
 
 
+# A DV closer to a bound than this fraction of its range counts as sitting on it
+DV_BOUND_TOLERANCE = 0.01
+
+
+def dvs_on_bounds(x, bounds, tolerance=DV_BOUND_TOLERANCE):
+    '''
+    DVs of the point x ({name: value}) within tolerance*(max-min) of a bound of `bounds` ({name: (min, max)}), or
+    beyond it. A best point there may be pinned by the bound rather than solved. Returns [(name, value, side, bound)].
+    '''
+    flagged = []
+    for name, (lo, hi) in bounds.items():
+        margin = tolerance * (hi - lo)
+        if x[name] <= lo + margin:
+            flagged.append((name, float(x[name]), "min", float(lo)))
+        elif x[name] >= hi - margin:
+            flagged.append((name, float(x[name]), "max", float(hi)))
+    return flagged
+
+
+def dvs_on_bounds_text(index, flagged, tolerance=DV_BOUND_TOLERANCE):
+    txt = (f"* WARNING: best evaluation #{index} sits on a DV bound (within {tolerance*100:.0f}% of its range); "
+           f"it may be pinned by the bound rather than solved:")
+    for name, value, side, bound in flagged:
+        txt += f"\n\t{name} = {value:.5f} at dvs_{side} = {bound:.5f}"
+    return txt
+
+
 class optimization_results:
     def __init__(self, file):
         self.file = file
@@ -1190,6 +1217,12 @@ class optimization_results:
             print("\t- Problem retrieving best evaluation", typeMsg="w")
             self.best_absolute = self.best_absolute_index = self.best_absolute_full = None
             
+    def addBoundWarning(self, index, flagged):
+        '''Appends the dvs_on_bounds warning of the best evaluation to the file.'''
+        self.lines += "\n\n" + dvs_on_bounds_text(index, flagged) + "\n"
+        self.OriginalLines = self.lines
+        self.save()
+
     def addLines(self, lines):
         self.lines = self.OriginalLines + lines
         self.save()
