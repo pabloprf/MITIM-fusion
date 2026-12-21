@@ -3,10 +3,9 @@ test_cgyro_launch_status.py
 ===========================
 The CGYRO launch body, the per-task probe and the auto-resubmit ledger, as small units.
 
-The launch body and the enforced input values are compared against the implementation of the
-commit BEFORE the refactor (read out of git, so nothing has to be kept in sync by hand): the bash
-MITIM ships to the cluster for every launch shape and every watchdog mode must be byte-identical,
-and the three _enforce_* must write the same values. The rest is pure-python: a probe line becomes
+The enforced input values are compared against the implementation of the commit BEFORE the refactor
+(read out of git, so nothing has to be kept in sync by hand): the three _enforce_* must write the same
+values. The launch bodies themselves are pinned by test_gk_control_golden.py. The rest is pure-python: a probe line becomes
 a RadiusStatus, a ledger entry round-trips through the JSON shape stored in cgyro_submission.json.
 
 Run as:
@@ -68,83 +67,9 @@ def reference_module():
     return module
 
 
-def fake_machine(srun_wrap=False):
-    return {"machine": "fake", "gpus_per_node": 4, "srun_wrap_calls": srun_wrap}
-
-
-def fake_resolved(shape):
-    '''The SLURMtools.resolve result for each launch shape the builder distinguishes.'''
-    if shape == "plain":
-        return types.SimpleNamespace(submission_type="slurm_array", mpi={"n": 4, "nomp": 8})
-    if shape == "numa":
-        return types.SimpleNamespace(submission_type="slurm_array",
-                                     mpi={"n": 4, "nomp": 8, "numa": 4, "mpinuma": 1, "nodes": 1})
-    return types.SimpleNamespace(submission_type="bash",
-                                 mpi={"n": 4, "nomp": 8, "numa": 4, "mpinuma": 1, "nodes": 1})
-
-
-@contextlib.contextmanager
-def patched(shape, hosts):
-    '''Machine block, MPI resolution and allocation hostnames, for both modules at once.'''
-    keep = (CONFIGread.machineSettings, SLURMtools.resolve, SIMtools.slurm_allocation_hostnames,
-            os.environ.get("SLURM_JOB_CPUS_PER_NODE"))
-    CONFIGread.machineSettings = lambda *a, **k: fake_machine(srun_wrap=(shape == "srun_wrap"))
-    SLURMtools.resolve = lambda *a, **k: fake_resolved(shape)
-    SIMtools.slurm_allocation_hostnames = lambda: list(hosts)
-    os.environ["SLURM_JOB_CPUS_PER_NODE"] = "128"
-    try:
-        yield
-    finally:
-        CONFIGread.machineSettings, SLURMtools.resolve, SIMtools.slurm_allocation_hostnames = keep[:3]
-        if keep[3] is None:
-            os.environ.pop("SLURM_JOB_CPUS_PER_NODE", None)
-        else:
-            os.environ["SLURM_JOB_CPUS_PER_NODE"] = keep[3]
-
-
-def build_body(module, shape, hosts, mode, load_balance, additional_command=""):
-    with patched(shape, hosts), contextlib.redirect_stdout(io.StringIO()):
-        cgyro = module.CGYRO()
-        cgyro._load_balance = load_balance
-        return cgyro.run_specifications["code_call"](
-            folder=FOLDER, p=EXEC, n=4, additional_command=additional_command, watchdog=mode)
-
-
-SHAPES = (("plain", []), ("numa", []), ("bash", ["node01", "node02"]), ("srun_wrap", ["node01", "node02"]))
-MODES = ((None, None),
-         (None, {"strategy": "wall_budget", "minutes_per_call": 45, "min_time": 120}),
-         ("stop", {"strategy": "extra_points", "min_time": 300}))
-
-
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
-
-
-def test_launch_bodies_are_byte_identical():
-    '''Every launch shape x watchdog mode produces exactly the bash of the reference commit, plus the
-    intended additions since: the requeue trim after the markers (templates/gk_control/cgyro_requeue_trim.sh) and the
-    exit verdict right after the launch (CgyroLaunchBody.exit_verdict).'''
-    old = reference_module()
-    if old is None:
-        print(f"SKIP: {REFERENCE_COMMIT} not available in this repo")
-        return
-    verdict = CGYROtools.CgyroLaunchBody(FOLDER, EXEC).exit_verdict()
-    trim = CGYROtools._ShellTemplate(CGYROtools._REQUEUE_TRIM_BASH).substitute(run_dir=f"{EXEC}/{FOLDER}").rstrip("\n")
-    t0_line = f'> "{EXEC}/{FOLDER}/.mitim_t0"\n'
-    n = 0
-    for shape, hosts in SHAPES:
-        for mode, load_balance in MODES:
-            new_body = build_body(CGYROtools, shape, hosts, mode, load_balance, additional_command="&& echo done")
-            old_body = build_body(old, shape, hosts, mode, load_balance, additional_command="&& echo done")
-            assert old_body.count("\n_mitim_rc=$?\n") == 1, f"{shape}/{mode}: reference body lost its _mitim_rc line"
-            old_body = old_body.replace("\n_mitim_rc=$?\n", f"\n_mitim_rc=$?\n{verdict}\n")
-            assert old_body.count(t0_line) == 1, f"{shape}/{mode}: reference body lost its .mitim_t0 line"
-            old_body = old_body.replace(t0_line, t0_line + trim + "\n")
-            assert new_body == old_body, (
-                f"{shape}/{mode}:\n--- reference ---\n{old_body}\n--- now ---\n{new_body}")
-            n += 1
-    print(f"PASS: {n} launch bodies (shape x watchdog mode) byte-identical to {REFERENCE_COMMIT} + requeue trim + exit verdict")
 
 
 def test_watchdog_modes_render_their_switches():
@@ -154,9 +79,9 @@ def test_watchdog_modes_render_their_switches():
         f"{EXEC}/{FOLDER}", {"strategy": "wall_budget", "minutes_per_call": 45, "min_time": 120}).wrap("cgyro -e .")
     stop = CGYROtools.Watchdog(f"{EXEC}/{FOLDER}", mode=CGYROtools.Watchdog.STOP, min_time=300).wrap("cgyro -e .")
 
-    assert manual.splitlines()[0].endswith("_lb_budget=0; _lb_min=0; _lb_discard=0"), manual.splitlines()[0]
-    assert budget.splitlines()[0].endswith("_lb_budget=2700; _lb_min=120; _lb_discard=0"), budget.splitlines()[0]
-    assert stop.splitlines()[0].endswith("_lb_budget=0; _lb_min=300; _lb_discard=1"), stop.splitlines()[0]
+    assert manual.splitlines()[0].endswith("_lb_budget=0; _lb_min=0; _lb_discard=0; _lb_guard=0; _lb_gt=0"), manual.splitlines()[0]
+    assert budget.splitlines()[0].endswith("_lb_budget=2700; _lb_min=120; _lb_discard=0; _lb_guard=0; _lb_gt=0"), budget.splitlines()[0]
+    assert stop.splitlines()[0].endswith("_lb_budget=0; _lb_min=300; _lb_discard=1; _lb_guard=0; _lb_gt=0"), stop.splitlines()[0]
     assert manual.splitlines()[1:] == stop.splitlines()[1:], "modes must differ only in the first line"
     assert "cgyro -e ." in manual and "@{" not in manual, manual
 
@@ -308,7 +233,6 @@ if __name__ == "__main__":
     test_radius_status_from_probe_line()
     test_ledger_entry_is_closed_and_json()
     test_probe_script_is_portable_bash()
-    test_launch_bodies_are_byte_identical()
     test_enforced_values_match_reference()
     test_shared_node_calls_get_their_own_gpus()
     print("\nALL PASS")
