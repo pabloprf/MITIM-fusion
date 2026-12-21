@@ -45,6 +45,11 @@ DESCRIPTION
     node fails (it raises, or returns a scalar), the DIII-D/C-Mod fetchers read the full record once and average it
     locally instead of caching the signal as a "no data" miss; a cached miss now also records its reason.
 
+*   🐛 **Warning when the best evaluation sits on a DV bound.** At the end of an optimization (PORTALS included), a best
+    point with a DV within 1% of its range from `dvs_min`/`dvs_max` is reported in the log and in
+    `optimization_results.out`; `PORTALSanalyzer` repeats it on reading and `plotMetrics` marks that gradient with a red
+    open square. Such a point, converged or not, may be pinned by the bound rather than solved.
+
 ### Changes for developers (internal execution)
 
 *   🔎 **NEW CHANGE**, description

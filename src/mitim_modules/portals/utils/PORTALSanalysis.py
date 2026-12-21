@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from mitim_tools.opt_tools import STRATEGYtools
+from mitim_tools.opt_tools.utils import BOgraphics
 from mitim_tools.misc_tools import IOtools, PLASMAtools, GRAPHICStools, LOGtools
 from mitim_tools.gacode_tools import TGLFtools, TGYROtools, PROFILEStools
 from mitim_modules.portals.utils import PORTALSplot
@@ -191,6 +192,13 @@ class PORTALSanalyzer:
 
         # Store indeces
         self.ibest = self.opt_fun.res.best_absolute_index
+
+        # DVs of the best evaluation on a bound of the run (as written in the optimization_results.out header);
+        # no best yet (ibest None) is handled below
+        best = self.opt_fun.res.best_absolute_full
+        self.ibest_on_bounds = [] if best is None else BOgraphics.dvs_on_bounds(best["x"], self.opt_fun.res.DVbounds)
+        if self.ibest_on_bounds:
+            print(BOgraphics.dvs_on_bounds_text(self.ibest, self.ibest_on_bounds), typeMsg="w")
 
         self.iextra = None if self.ilast == self.ibest else self.ilast
 

@@ -388,6 +388,8 @@ def PORTALSanalyzer_plotMetrics(
             plotFlows=plotFlows and (self.ibest == indexUse),
             addFlowLegend=cont == len(indeces_plot) - 1,
         )
+
+    _mark_dvs_on_bounds(self, {"te": axTe_g, "ti": axTi_g, "ne": axne_g, "nZ": axnZ_g})
     
     if axTe is not None:
         ax = axTe
@@ -1012,6 +1014,17 @@ def PORTALSanalyzer_plotMetrics(
     # Save plot
     if file_save is not None:
         plt.savefig(file_save, transparent=True, dpi=300)
+
+def _mark_dvs_on_bounds(self, axes_gradient):
+    '''Red open square on each gradient of the best evaluation that sits on its DV bound (self.ibest_on_bounds).'''
+    if not self.ibest_on_bounds or self.ibest >= len(self.powerstates):
+        return
+    rho = self.powerstates[self.ibest].plasma["rho"][0].cpu().numpy()
+    for name, value, _, _ in self.ibest_on_bounds:
+        channel, i = name[2:].rsplit("_", 1)
+        if axes_gradient.get(channel) is not None:
+            axes_gradient[channel].plot(rho[int(i)], value, "s", mfc="none", mec="r", mew=1.5, markersize=9)
+
 
 def define_extra_iterators(self):
 
