@@ -170,6 +170,21 @@ def test_stop_rule():
         _ramp(d, nt=300, n_last=150, qi_start=50.0, qi_end=56.0)
         v = guard.verdict(str(d))
         assert v.startswith("STOP") and "late/early=1.06" in v, v
+        # two-sided: a Qi still decaying out of its overshoot, 90 -> 30 (late/early ~0.6), is left running
+        d = _fake_radius(root / "decaying", nt=300, qe=10.0, qi=30.0)
+        _ramp(d, nt=300, n_last=150, qi_start=90.0, qi_end=30.0)
+        v = guard.verdict(str(d))
+        assert v.startswith("WAIT") and "late/early=0.6" in v, v
+        print(f"\t(still decaying: {v})")
+
+        # the stretch [max(floor_time, t/2), t] must span a whole window: right after a resume that
+        # crosses floor_time (50 here) it holds a few outputs and one burst would set the ratio
+        d = _fake_radius(root / "just_past_floor", nt=55)
+        v = guard.verdict(str(d))
+        assert v.startswith("WAIT") and "stretch=5<window" in v, v
+        print(f"\t(stretch shorter than the window: {v})")
+        assert guard.verdict(str(_fake_radius(root / "one_window_past_floor", nt=70))).startswith("STOP")
+
         d = _fake_radius(root / "rising_tolerant", nt=300, qe=10.0, qi=30.0, options={"rising_tolerance": 1.0})
         _ramp(d, nt=300, n_last=150, qi_start=30.0, qi_end=90.0)
         assert guard.verdict(str(d)).startswith("STOP")

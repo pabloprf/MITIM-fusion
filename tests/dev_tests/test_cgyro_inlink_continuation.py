@@ -31,6 +31,7 @@ if str(mitim_root) not in sys.path:
 from mitim_tools.gacode_tools import CGYROtools
 from mitim_tools.simulation_tools import SIMtools
 from mitim_tools.simulation_tools.gk_control import markers, rescue
+from mitim_tools.simulation_tools.gk_control import status as SIMtools_status
 
 FOLDER = "base_cgyro/rho_0.6712"
 INPUT = "DELTA_T=0.01\nMAX_TIME=600.0\nPRINT_STEP=100\nRESTART_STEP=10\nN_RADIAL=128\n"
@@ -55,6 +56,7 @@ class FakeJob:
         self.resubmits = []
         self.next_jobid = "67890"
         self.in_queue = []              # jobids squeue still lists
+        self.nodes = {}                 # target -> sacct NodeList
 
     def node_of(self, array_index):
         return "node05"
@@ -67,6 +69,8 @@ class FakeJob:
 
     def execute(self, cmd, printYN=False):
         self.executed.append(("execute", cmd))
+        if cmd.startswith("sacct") and "NodeList" in cmd:
+            return self.nodes.get(cmd.split()[2], ""), ""
         if cmd.startswith("sacct"):
             target = cmd.split()[2]
             return (f"{self.sacct[target]}|01:00:00" if target in self.sacct else ""), ""
@@ -282,6 +286,108 @@ def test_ledger_round_trip():
     print("PASS test_ledger_round_trip")
 
 
+def _probe_row(rescue_child, gone, since=60):
+    '''The row the poll builds for a radius running on `rescue_child`, a RUNNING probe line updated `since` s ago.'''
+    line = f"{FOLDER}|RUNNING|5.0|80|3600|{since}|120|0"
+    return SIMtools_status.RadiusStatus.from_probe_line(line, slurm_state="NOT FOUND", job_terminal=True,
+                                                        rescue_child=rescue_child, rescue_child_gone=gone).to_row()
+
+
+def test_timed_out_child_gets_its_continuation_at_once():
+    # B-082: the continuation c1 hit its wall clock while the parent array had already left the queue.
+    # The poll that sees c1 gone must already offer it for continuation: before, its row read RUNNING
+    # until it turned stale, the wait loop ended first and the evaluation raised.
+    assert _probe_row("67890", gone=False)["effective"] == "RUNNING"
+    r = _probe_row("67890", gone=True)
+    assert r["effective"] == "TIMED_OUT", r
+    first = {"n_attempts": 0, "child_jobids": ["67890"], "last_action_at": None, "status": "active", "continuation_jobids": ["67890"]}
+    sim = FakeSim(ledger={FOLDER: first})
+    job = sim.simulation_job
+    job.sacct["67890"] = "TIMEOUT"
+    job.t_tag, job.t_end_file, job.next_jobid = "405.0", "67890_0 500", "67891"
+    poll(sim, r)
+    assert [x[1] for x in job.resubmits] == ["_continue_rho_0.6712_c2"], job.resubmits
+    assert abs(key(job.remote_input, "MAX_TIME") - 95.0) < 1e-6
+    # and none after: c2 times out too, the cap (2) is spent
+    job.sacct["67891"] = "TIMEOUT"
+    job.resubmits.clear()
+    poll(sim, _probe_row("67891", gone=True))
+    assert not job.resubmits
+    print("PASS test_timed_out_child_gets_its_continuation_at_once")
+
+
+def _next_link(ledger, cap=2):
+    '''The ledger a re-attached driver carries into a NEW submission (job 22222) that continues FOLDER in place.'''
+    sim = FakeSim(ledger=ledger)
+    sim.auto_resubmit_settings["max_continuations_per_rho"] = cap
+    sim.simulation_job.jobid = "22222"
+    sim._rescued_in_place = [FOLDER]
+    rescue.carry_ledger_to_new_submission(sim)
+    return sim
+
+
+def test_cap_holds_across_driver_links():
+    # B-082: a prep rescue in the next driver link is a continuation too, and the history survives the link
+    old = {FOLDER: {"n_attempts": 1, "child_jobids": ["111", "67890"], "last_action_at": None, "status": "TERMINAL_NO_RESCUE:TIMEOUT",
+                    "continuation_jobids": ["67890"], "bad_nodes": ["nodeX"]},
+           "base_cgyro/rho_0.9000": {"n_attempts": 0, "child_jobids": ["333"], "last_action_at": None, "status": "active"}}
+    sim = _next_link(old)
+    entry = sim._resubmit_ledger[FOLDER]
+    assert entry["continuation_jobids"] == ["67890", "22222_2"] and entry["child_jobids"] == [], entry
+    assert entry["n_attempts"] == 1 and entry["status"] == "active" and entry["bad_nodes"] == ["nodeX"]
+    assert "base_cgyro/rho_0.9000" not in sim._resubmit_ledger, "a radius launched afresh starts a fresh record"
+    # the new element times out: 2 continuations already, none more
+    job = sim.simulation_job
+    job.sacct["22222_2"] = "TIMEOUT"
+    poll(sim, row("TIMED_OUT", 0))
+    assert not job.resubmits
+    print("PASS test_cap_holds_across_driver_links")
+
+
+def test_no_second_job_in_a_folder_that_runs():
+    # B-083: after the prep rescue relaunched the radius in the new array, the dead continuation of the
+    # previous link must not be continued again (two CGYRO jobs wrote to the same folder)
+    old = {FOLDER: {"n_attempts": 0, "child_jobids": ["67890"], "last_action_at": None, "status": "active", "continuation_jobids": ["67890"]}}
+    sim = _next_link(old, cap=5)
+    job = sim.simulation_job
+    job.sacct["67890"] = "TIMEOUT"          # the old child
+    job.sacct["22222_2"] = "RUNNING"        # this submission's element, in the same folder
+    poll(sim, row("STALLED", 400))
+    assert not job.resubmits and not job.commands("sacct -j 67890"), job.executed
+    # a just-launched element is not in sacct yet: squeue says PENDING, still nothing launched
+    del job.sacct["22222_2"]
+    poll(sim, row("STALLED", 400))
+    assert not job.resubmits
+
+    # prep path: any job of the radius still queued (here a stall resubmit, no continuation) blocks a relaunch
+    entry = {"n_attempts": 1, "child_jobids": ["55555"], "last_action_at": None, "status": "active"}
+    sim, tmp = _interrupted_sim({FOLDER: entry}, in_queue=["55555"])
+    try:
+        rescue.rescue_interrupted_runs(sim, {"rescue_interrupted": True}, [tmp], [FOLDER], "input.cgyro")
+        raise AssertionError("a radius whose resubmitted job is still queued must not be launched again")
+    except RuntimeError as e:
+        assert "55555" in str(e)
+    print("PASS test_no_second_job_in_a_folder_that_runs")
+
+
+def test_prep_rescue_stops_at_the_cap():
+    # the cap (2) was spent in earlier links: the next link stops before staging instead of a launch 4
+    entry = {"n_attempts": 0, "child_jobids": [], "last_action_at": None, "status": "active", "continuation_jobids": ["67890", "22222_2"]}
+    sim, tmp = _interrupted_sim({FOLDER: entry}, in_queue=[])
+    try:
+        rescue.rescue_interrupted_runs(sim, {"rescue_interrupted": True}, [tmp], [FOLDER], "input.cgyro")
+        raise AssertionError("a radius that used all its continuations must not be relaunched")
+    except RuntimeError as e:
+        assert "max_continuations_per_rho" in str(e) and FOLDER in str(e) and markers.BUDGET_TAG in str(e), e
+    assert key((tmp / "input.cgyro").read_text(), "MAX_TIME") == 600.0, "nothing staged or trimmed"
+    # one continuation left: continued as usual
+    entry["continuation_jobids"] = ["67890"]
+    sim, tmp = _interrupted_sim({FOLDER: entry}, in_queue=[])
+    rescue.rescue_interrupted_runs(sim, {"rescue_interrupted": True}, [tmp], [FOLDER], "input.cgyro")
+    assert sim.simulation_job.preserve_subfolders == [FOLDER] and sim._rescued_in_place == [FOLDER]
+    print("PASS test_prep_rescue_stops_at_the_cap")
+
+
 if __name__ == "__main__":
     test_timeout_with_tag_continues_to_original_t_end()
     test_restart_step_follows_the_trim_and_t_end_fallback()
@@ -292,3 +398,7 @@ if __name__ == "__main__":
     test_continuation_without_stall_rescue()
     test_next_link_does_not_double_continue()
     test_ledger_round_trip()
+    test_timed_out_child_gets_its_continuation_at_once()
+    test_cap_holds_across_driver_links()
+    test_no_second_job_in_a_folder_that_runs()
+    test_prep_rescue_stops_at_the_cap()

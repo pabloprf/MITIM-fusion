@@ -25,6 +25,16 @@ DESCRIPTION
     nearest `input.gacode` grid point instead of interpolating, off by up to tens of % near the edge on coarse grids
     (VITALS calibrations, standalone scans; PORTALS/MAESTRO fluxes were never affected, only the physical-unit TGLF tabs
     of `mitim_plot_portals --complete`). NEO momentum fluxes in physical units now use pi_gb (was s_gb / g_gb).
+*   🐛 **PORTALS-CGYRO rescues keep one record per radius across driver links.** A continuation that hit its wall
+    clock after the array left the queue is now continued (the evaluation used to raise); `max_continuations_per_rho`
+    counts every in-place continuation, also the next link's, and a radius that spent it stops the next link with an
+    error instead of a new launch; a dead job of an earlier link is never continued next to the radius's new element
+    (two CGYRO jobs once wrote to one folder). A start-up node fault is resubmitted once on another node, failed nodes
+    stay excluded, and the slurm `exclude` of `config_user.json` is re-read at every submission.
+*   🐛 **CGYRO fluxes: zero `ky_cflux` outputs and premature cost-guard stops.** All-zero `bin.cgyro.ky_cflux` outputs
+    (a CGYRO write glitch on large grids) are read from `bin.cgyro.ky_flux`, with a warning, instead of pulling the
+    averages down; repeated `out.cgyro.time` rows are read once. The cost guard no longer stops a radius on a flux
+    stretch shorter than `window` nor while its flux is still falling (saturation test now two-sided).
 
 ### Changes for developers (internal execution)
 

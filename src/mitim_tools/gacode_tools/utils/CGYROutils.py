@@ -326,7 +326,8 @@ class CGYROoutput(SIMtools.GACODEoutput):
         else:
             self.linear = False
 
-        self.cgyrodata.getflux(cflux='auto')
+        if self.cgyrodata.getflux(cflux='auto'):
+            self._fill_zero_cflux_rows()
         self.cgyrodata.getnorm("elec")
         self.cgyrodata.getgeo()
         self.cgyrodata.getxflux()
@@ -563,6 +564,9 @@ class CGYROoutput(SIMtools.GACODEoutput):
             return
         rows = np.fromfile(ftime, dtype='float', sep=' ')
         nt = len(rows) // 4
+        rows = self._drop_repeated_times(ftime, rows[:4 * nt].reshape(nt, 4))
+        nt = len(rows)
+        rows = rows.flatten()
         n_n, n_species, n_field = np.loadtxt(fgrid)[:3].astype(int)
         rec = int(n_n * n_species * n_field)
         size = fflux.stat().st_size
@@ -583,6 +587,60 @@ class CGYROoutput(SIMtools.GACODEoutput):
         np.savetxt(ftime, rows[:4 * nt_eff].reshape(nt_eff, 4), fmt='%.8E')
         for name in self._PER_OUTPUT_BINARIES:
             self._trim_binary(d / f"bin.cgyro.{name}", nt, nt_eff)
+
+    def _drop_repeated_times(self, ftime, rows):
+        '''
+        The (nt, 4) rows of out.cgyro.time without those whose t does not advance past the previous one:
+        two CGYRO jobs resumed in the same folder (a duplicate launch) each append their own rows, while
+        the binaries keep one record per output. In the private read directory the time file is replaced
+        by the kept rows; a bare run folder is only warned about.
+        '''
+        keep = np.ones(len(rows), dtype=bool)
+        t_max = -np.inf
+        for i, t in enumerate(rows[:, 0]):
+            keep[i] = t > t_max
+            t_max = max(t_max, t)
+        if keep.all():
+            return rows
+        repeated = ", ".join(f"{t:g}" for t in rows[~keep, 0][:10])
+        msg = f"out.cgyro.time repeats {int((~keep).sum())} time(s) ({repeated}), two jobs wrote to this folder?"
+        if self._read_tmpdir is None:
+            print(f"\t- {msg}; reading as is", typeMsg='w')
+            return rows
+        print(f"\t- {msg}; reading each time once", typeMsg='w')
+        ftime.unlink()
+        np.savetxt(ftime, rows[keep], fmt='%.8E')
+        return rows[keep]
+
+    def _fill_zero_cflux_rows(self):
+        '''
+        CGYRO has been seen to write outputs whose bin.cgyro.ky_cflux record is exactly zero while
+        bin.cgyro.ky_flux, the fields and the frequencies of that output are normal (intermittent, on the
+        largest grids). pygacode reads ky_cflux whenever gamma_e != 0 and n_n > 1, so those rows would pull
+        every time average down by the fraction of zero rows. They are replaced by the ky_flux record of the
+        same output: the two definitions agree in the time average (to a few %) but not output by output,
+        so only the zero rows are taken from ky_flux, and the time grid stays uniform.
+        '''
+        data = self.cgyrodata
+        _, fmt, raw = data.extract('.cgyro.ky_flux')
+        if fmt == 'null':
+            return
+        shape = data.ky_flux.shape
+        nd = int(np.prod(shape))
+        # the same number of moments in both files, or the records would not line up
+        if raw.size // (nd // shape[1]) != shape[1]:
+            print("\t- bin.cgyro.ky_flux and bin.cgyro.ky_cflux hold different record sizes; zero ky_cflux rows not checked", typeMsg='w')
+            return
+        ky_flux = np.reshape(raw[:nd], shape, 'F')
+        zero = np.all(data.ky_flux == 0.0, axis=(0, 1, 2, 3)) & np.any(ky_flux != 0.0, axis=(0, 1, 2, 3))
+        if not zero.any():
+            return
+        rows = np.where(zero)[0]
+        print(f"\t- bin.cgyro.ky_cflux is all zero at {len(rows)} of {zero.size} outputs (t = "
+              f"{', '.join(f'{data.t[i]:g}' for i in rows[:10])}{' ...' if len(rows) > 10 else ''}) while bin.cgyro.ky_flux "
+              f"is not; those outputs are read from bin.cgyro.ky_flux", typeMsg='w')
+        data.ky_flux[..., rows] = ky_flux[..., rows]
+        self.cflux_zero_rows = rows
 
     # The binaries CGYRO appends one record to at every output, besides ky_flux (as cgyro_inplace_truncate.sh)
     _PER_OUTPUT_BINARIES = ("ky_cflux", "lky_flux_n", "lky_flux_e", "lky_flux_v", "kxky_n", "kxky_e", "kxky_v", "kxky_phi",

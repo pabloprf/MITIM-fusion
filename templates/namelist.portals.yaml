@@ -527,7 +527,12 @@ transport:
         # writing a restart is also continued in place within the same submission: as soon as its
         # radius goes stale (or the array is gone), the poll trims its input.cgyro so the run ends
         # at its original t_end and resubmits it alone (out.cgyro.tag kept: t continues). At most
-        # this many per rho and evaluation, counted apart from max_resubmits_per_rho.
+        # this many per rho and evaluation, counted apart from max_resubmits_per_rho. Every in-place
+        # continuation counts, whichever driver link launched it: a radius the next link continues
+        # in place (rescue_interrupted) counts as one, and the count is kept across links while the
+        # evaluation re-attaches (check_existing_runs, cgyro_submission.json). A radius that used them
+        # all and is still unfinished is not relaunched by the next link: it stops with an error
+        # naming the radius (dependent chain jobs held), like a held radius (mitim_abort.tag).
         max_continuations_per_rho: 2
 
         # Auto stall-detect-and-resubmit. The custom checker classifies each
@@ -542,8 +547,15 @@ transport:
         #   3. resubmits a single-task sbatch into the same subfolder with
         #      `--exclude=<bad_node>` parsed from the parent array's
         #      NODELIST so the rescue lands somewhere else.
+        # A rho whose job FAILED or lost its node before writing any
+        # out.cgyro.timing (a start-up node fault) is resubmitted the same way
+        # (no scancel needed), with the node sacct names excluded. Every node a
+        # job of the evaluation failed on stays excluded from all its later
+        # resubmits and continuations, and the slurm exclude of config_user.json
+        # is read again at every submission (an edit reaches a running driver).
         # Cap: max_resubmits_per_rho per BO iteration (the ledger lives on
-        # the gk_object and resets each new evaluation). After the cap is
+        # the gk_object and resets each new evaluation; a link that continues
+        # it keeps the count). After the cap is
         # exhausted that rho is left alone; fetch reports it missing and
         # downstream handles the gap. Set auto_resubmit_enabled=False to
         # restore the historical detect-only behavior.
@@ -662,8 +674,11 @@ transport:
         #     target minus neoclassical, as in restart_from_cases "best"). Only ABOVE the target: a
         #     flux far below it at early times may just not have saturated. Particle flux is not
         #     used (its target is near zero).
-        #   - that flux is no longer rising: its mean over the 2nd half of [max(floor_time, t/2), t]
-        #     is <= (1 + rising_tolerance) x its mean over the 1st half (null: no saturation test).
+        #   - [max(floor_time, t/2), t] spans at least `window` a/cs: just past floor_time it holds a
+        #     couple of outputs, and one burst would set the ratio.
+        #   - that flux has saturated: its mean over the 2nd half of [max(floor_time, t/2), t] is
+        #     within (1 +- rising_tolerance) x its mean over the 1st half, so neither a flux still
+        #     rising nor a decaying overshoot is stopped (null: no saturation test).
         #   - t >= min_time [a/cs]; waived when the wall time still needed to reach the end of the
         #     run at the current cost is >= waive_min_time_hours.
         #   - t >= floor_time [a/cs], which is never waived (keeps the linear overshoot out).

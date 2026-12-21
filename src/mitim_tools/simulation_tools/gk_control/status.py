@@ -102,7 +102,7 @@ class RadiusStatus:
     max_time: float = None
 
     @classmethod
-    def from_probe_line(cls, line, slurm_state=None, job_terminal=False, rescue_child=None):
+    def from_probe_line(cls, line, slurm_state=None, job_terminal=False, rescue_child=None, rescue_child_gone=False):
         '''
         One `folder|state|avg|steps|wall|since_update|tag|exited[|last|t|t0|max_time]` probe line.
 
@@ -116,7 +116,9 @@ class RadiusStatus:
                (the job is already gone but the staleness window has not elapsed yet)
             4. otherwise what the probe reported.
         A radius already handed to a rescue job (`rescue_child`) no longer belongs to the array, so the
-        array's slurm state (e.g. NOT FOUND after a re-attach) does not time it out.
+        array's slurm state (e.g. NOT FOUND after a re-attach) does not time it out; that job leaving the
+        queue (`rescue_child_gone`) does, at once: otherwise the poll that sees the last job gone ends the
+        wait before the row turns stale, and a wall-hit continuation is never continued again.
         Returns None for a malformed line (a remote that could not stat, a truncated read).
         '''
         parts = line.strip().split("|")
@@ -139,7 +141,9 @@ class RadiusStatus:
             rescue_child=rescue_child,
             **{name: _as_float(parts[i]) for i, name in enumerate(("seconds_per_step_last", "t", "t0", "max_time"), start=8) if len(parts) > i},
         )
-        status._reclassify(slurm_state, job_terminal and rescue_child is None)
+        if rescue_child is not None:
+            job_terminal, slurm_state = rescue_child_gone, f"{rescue_child} left the queue"
+        status._reclassify(slurm_state, job_terminal)
         return status
 
     @property

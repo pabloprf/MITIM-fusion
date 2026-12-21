@@ -308,13 +308,15 @@ def cgyro_per_task_status(sim, session=None):
 
     rescue_children = {folder: entry["child_jobids"][-1]
                        for folder, entry in (getattr(sim, "_resubmit_ledger", None) or {}).items() if entry.get("child_jobids")}
+    gone = _children_out_of_queue(job, rescue_children.values())
 
     print(f"\t- Per-task CGYRO status ({len(folders)} element(s)):")
     rows = []
     for line in lines:
         folder = line.strip().split("|")[0]
         status = RadiusStatus.from_probe_line(line, slurm_state=slurm_state, job_terminal=job_terminal,
-                                              rescue_child=rescue_children.get(folder))
+                                              rescue_child=rescue_children.get(folder),
+                                              rescue_child_gone=rescue_children.get(folder) in gone)
         if status is None:
             continue
         text, type_msg = status.describe()
@@ -322,6 +324,19 @@ def cgyro_per_task_status(sim, session=None):
         rows.append(status.to_row())
 
     return rows
+
+
+def _children_out_of_queue(job, jobids):
+    '''The rescue/continuation jobs among `jobids` squeue no longer lists; none when squeue gives no verdict.'''
+    jobids = list(jobids)
+    if not jobids:
+        return set()
+    try:
+        states, _ = SIMtools.jobids_in_queue(job, jobids)
+    except Exception as e:
+        print(f"\t- [per-task status] squeue of the rescue jobs failed ({type(e).__name__}: {e}); treating them as queued", typeMsg='w')
+        return set()
+    return set() if states is None else set(jobids) - set(states)
 
 
 def cgyro_per_task_callback(sim):
