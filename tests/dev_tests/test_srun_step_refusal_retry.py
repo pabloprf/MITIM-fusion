@@ -253,7 +253,7 @@ def test_outputs_only_folder_is_not_repeated():
 
 
 def test_mpi_daemon_launch_failure_is_rerun():
-    # B-080: a NEO started through mpirun, whose per-node daemon srun failed for all 7 radii
+    # a NEO started through mpirun, whose per-node daemon srun failed for all 7 radii
     assert FARMINGtools.mpi_daemon_launch_failures(MPI_DAEMON_FAILURE * 7) == 7
     assert FARMINGtools.srun_step_refusals(MPI_DAEMON_FAILURE * 7) == 0
     job, calls = _job(fail_times=1, error=MPI_DAEMON_FAILURE * 7)
@@ -270,7 +270,7 @@ def test_mpi_daemon_launch_failure_is_rerun():
 
 
 def test_dispatch_blocking_restores_the_staged_inputs():
-    # B-080: the failed retrieval removed the rho folder (staged input and retrieval target at once);
+    # the failed retrieval removed the rho folder (staged input and retrieval target at once);
     # the repeat must find the staged input again instead of giving up
     tmp = Path(tempfile.mkdtemp())
     rho = tmp / "rho_0.5"

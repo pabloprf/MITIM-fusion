@@ -294,7 +294,7 @@ def _probe_row(rescue_child, gone, since=60):
 
 
 def test_timed_out_child_gets_its_continuation_at_once():
-    # B-082: the continuation c1 hit its wall clock while the parent array had already left the queue.
+    # the continuation c1 hit its wall clock while the parent array had already left the queue.
     # The poll that sees c1 gone must already offer it for continuation: before, its row read RUNNING
     # until it turned stale, the wait loop ended first and the evaluation raised.
     assert _probe_row("67890", gone=False)["effective"] == "RUNNING"
@@ -327,7 +327,7 @@ def _next_link(ledger, cap=2):
 
 
 def test_cap_holds_across_driver_links():
-    # B-082: a prep rescue in the next driver link is a continuation too, and the history survives the link
+    # a prep rescue in the next driver link is a continuation too, and the history survives the link
     old = {FOLDER: {"n_attempts": 1, "child_jobids": ["111", "67890"], "last_action_at": None, "status": "TERMINAL_NO_RESCUE:TIMEOUT",
                     "continuation_jobids": ["67890"], "bad_nodes": ["nodeX"]},
            "base_cgyro/rho_0.9000": {"n_attempts": 0, "child_jobids": ["333"], "last_action_at": None, "status": "active"}}
@@ -345,7 +345,7 @@ def test_cap_holds_across_driver_links():
 
 
 def test_no_second_job_in_a_folder_that_runs():
-    # B-083: after the prep rescue relaunched the radius in the new array, the dead continuation of the
+    # after the prep rescue relaunched the radius in the new array, the dead continuation of the
     # previous link must not be continued again (two CGYRO jobs wrote to the same folder)
     old = {FOLDER: {"n_attempts": 0, "child_jobids": ["67890"], "last_action_at": None, "status": "active", "continuation_jobids": ["67890"]}}
     sim = _next_link(old, cap=5)
