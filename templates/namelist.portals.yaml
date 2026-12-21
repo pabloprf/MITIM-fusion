@@ -54,7 +54,7 @@ solution:
     #           ...
     ymin: 1.0               # Means it will explore -1x from the original gradients, i.e. from 0.0 gradient
     ymax: 3.0               # Means it will explore +3x from the original gradients, i.e. up to 3 x aLT_original
-    yminymax_atleast: [0,2] # Defines minimum range of exploration, e.g. [0,2] means the gradient range will be at least from 0.0 to 2.0 even if not achieved via the ymin & ymax specification
+    yminymax_atleast: [0,3] # Defines minimum range of exploration, e.g. [0,3] means the gradient range will be at least from 0.0 to 3.0 even if not achieved via the ymin & ymax specification (flat inner-core gradients otherwise get a box too small for flux-matching)
 
     # enforce_finite_aLT is used to be able to select ymin = 2.0 for ne but ensure that te, ti is at, e.g., enforce_finite_aLT = 0.95
     enforce_finite_aLT: null
@@ -1017,8 +1017,8 @@ optimization_options:
     # Fit, in the turbulent surrogates of each radius, the evaluations far from flux-matching there (Qe or Qi |transport - target| > factor x
     # (|Qe_tar| + |Qi_tar|); heat-flux scale since particle targets can be ~0) with a standard deviation of std_fraction x their value. They stop biasing the surrogate where the solution is, but still tell
     # it that the flux is large there. Residuals and the best point use the evaluated values.
-    # null = fit the evaluated values; "import::mitim_modules.portals.PORTALStools.training_transform_portals" to apply it
-    training_transform: null
+    # null = fit the evaluated values; "import::mitim_modules.portals.PORTALStools.training_transform_portals" to apply it (default)
+    training_transform: "import::mitim_modules.portals.PORTALStools.training_transform_portals"
     training_transform_params: {factor: 10.0, std_fraction: 1.0}
 
     # To avoid messing surrogates with exploiding fluxes, remove them from the training set if they are outside of 100 std from the rest of points
