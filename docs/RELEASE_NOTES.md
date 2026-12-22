@@ -24,6 +24,10 @@ DESCRIPTION
     near-best and live tabs at each evaluation end.
 
 
+*   📏 **PORTALS-CGYRO options by radius.** `transport.options.cgyro.run.extraOptions_radial` selects radii by position
+    (`"roa>=0.85": {MAX_TIME: 300}`; `roa` or `rho`, with `>=`, `<=`, `>`, `<`) and gives them their own CGYRO options, e.g. a
+    shorter run or a larger radial box at the edge. A value of `extraOptions` can also be a list with one value per radius.
+
 ### Bug Fixes
 
 *   🐛 **TGLF and NEO results in physical units are evaluated at the simulated radius.** The `*_unn` fluxes, fluctuation

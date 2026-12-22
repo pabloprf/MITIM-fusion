@@ -9,7 +9,7 @@ from mitim_tools.misc_tools.LOGtools import printMsg as print
 from mitim_modules.powertorch.physics_models.utils.cgyro_extra_points import ExtraPointHarvester
 from mitim_modules.powertorch.physics_models.utils.cgyro_restart import RestartChain, RestartPlan
 from mitim_tools.simulation_tools.gk_control.submission import GKSubmission, gk_job_name_suffix
-from mitim_modules.powertorch.physics_models.utils.per_iter_overrides import PerIterOverrides
+from mitim_modules.powertorch.physics_models.utils.per_iter_overrides import PerIterOverrides, RadialOverrides
 
 
 # powerstate attribute <key>_turb / <key>_turb_stds <- (mean, std) attributes of one code output.
@@ -239,6 +239,10 @@ class gyrokinetic_model:
             ctx.run_kwargs.get("extraOptions"), ctx.evaluation_number) or {}
         ctx.run_kwargs["allocation"] = PerIterOverrides.from_run_options(run_options, "allocation").merge(
             ctx.run_kwargs.get("allocation"), ctx.evaluation_number)
+
+        # Per-radius overrides, after the per-iteration ones so that they act on this evaluation's values
+        ctx.run_kwargs["extraOptions"] = RadialOverrides(run_options.get("extraOptions_radial")).merge(
+            ctx.run_kwargs["extraOptions"], rho=ctx.rho_locations, roa=self.powerstate.plasma["roa"][0, 1:].tolist())
 
         return ctx
 

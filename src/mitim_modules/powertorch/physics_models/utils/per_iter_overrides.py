@@ -1,6 +1,8 @@
 '''
 Per-iteration namelist overrides (`extraOptions_special`, `allocation_special`): dicts keyed by
 an iteration selector, merged on top of the baseline value for the iteration being evaluated.
+Per-radius overrides (`extraOptions_radial`): dicts keyed by a radius selector, turned into the
+one-value-per-radius lists that SIMtools.modifyInputs picks by radius index.
 Selector syntax and examples live in templates/namelist.portals.yaml.
 '''
 
@@ -106,3 +108,52 @@ class PerIterOverrides:
             f"-> added {added}, changed {changed}",
             typeMsg='i',
         )
+
+
+class RadialOverrides:
+    '''
+    One `extraOptions_radial` spec: {"roa>=0.85": {"MAX_TIME": 300}, "rho<0.4": {...}}. A key is a
+    coordinate ("roa" = r/a or "rho" = normalized toroidal flux), a comparison (>=, <=, >, <) and a
+    value. Keys are applied in the order written, so a later one wins where two match.
+    '''
+
+    COORDINATES = ("roa", "rho")
+
+    def __init__(self, spec, label="extraOptions_radial"):
+        self.label = label
+        self.spec = spec or {}
+
+    def mask(self, key, coordinates):
+        '''Which radii the key selects. A malformed key raises: a silently ignored one would run
+        the radius with the baseline and nobody would notice.'''
+        text = str(key).replace(" ", "")
+        name = next((c for c in self.COORDINATES if text.startswith(c)), None)
+        for op, cmp in IterationSelector.COMPARISONS:
+            if name is not None and text[len(name):].startswith(op):
+                threshold = float(text[len(name) + len(op):])
+                return [cmp(x, threshold) for x in coordinates[name]]
+        raise ValueError(f"[{self.label}] Malformed key {key!r}; expected e.g. 'roa>=0.85' or 'rho<0.4'")
+
+    def merge(self, baseline, rho, roa):
+        '''
+        `baseline` (the extraOptions of this evaluation) with every overridden option expanded to
+        a list with one value per radius, as a NEW dict. An overridden option needs a baseline
+        value (scalar or list) for the radii the keys do not select.
+        '''
+        merged = dict(baseline) if baseline else {}
+        coordinates = {"rho": list(rho), "roa": list(roa)}
+
+        for key, overrides in self.spec.items():
+            selected = self.mask(key, coordinates)
+            if not any(selected):
+                print(f"\t- [{self.label}] Key {key!r} selects no radius (r/a = {[round(x, 4) for x in roa]})", typeMsg='w')
+                continue
+            for option, value in (overrides or {}).items():
+                if option not in merged:
+                    raise ValueError(f"[{self.label}] {option} is overridden by {key!r} but has no value in extraOptions for the other radii")
+                current = merged[option]
+                per_radius = list(current) if isinstance(current, (list, tuple)) else [current] * len(selected)
+                merged[option] = [value if hit else old for hit, old in zip(selected, per_radius)]
+            print(f"\t- [{self.label}] {key!r} -> " + ", ".join(f"{o} = {merged[o]}" for o in (overrides or {})), typeMsg='i')
+
+        return merged

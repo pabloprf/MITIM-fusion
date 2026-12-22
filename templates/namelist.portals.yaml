@@ -344,6 +344,16 @@ transport:
 
       run:
         code_settings: "Nonlinear_reduced1"
+
+        # Options written to input.cgyro on top of code_settings. A value can be:
+        #   - a scalar, used at every radius:                  MAX_TIME: 500
+        #   - a LIST with one value per predicted radius, in the order of predicted_roa / predicted_rho:
+        #                                                       MAX_TIME: [500, 500, 500, 300]
+        # A list is positional: it must have as many values as radii and be rewritten if the radial grid changes.
+        # To address radii by position in the plasma, use `extraOptions_radial` below, which builds the list for you.
+        # The run control is per radius already (watchdog, cost guard, live tab and mitim_kill_cgyro read the run
+        # length from each radius's own input.cgyro), so e.g. a shorter MAX_TIME or a larger N_RADIAL at one radius
+        # needs nothing else.
         extraOptions: {}
 
         # Per-key overrides of the model's preprocess_options (templates/input.cgyro.models.yaml:
@@ -477,6 +487,24 @@ transport:
         # an alias for `extraOptions_special: {"0": {...}}` but prints a
         # notice.
         extraOptions_special: {}
+
+        # Per-radius CGYRO extraOptions overrides, applied after `extraOptions_special`. Keyed by radius selectors:
+        # a coordinate ("roa" = r/a, or "rho" = normalized toroidal flux), a comparison (>=, <=, >, <) and a value.
+        # Each selected radius takes the override; the other radii keep the value of `extraOptions`, so an
+        # overridden option must have a value there. Keys are applied in the order written (a later one wins where
+        # two match), a key that selects no radius prints a warning, and a malformed key stops the run.
+        # Example: a shorter run and a longer radial box outside r/a = 0.85:
+        #   extraOptions:
+        #     MAX_TIME: 500
+        #     N_RADIAL: 240
+        #   extraOptions_radial:
+        #     "roa>=0.85":
+        #       MAX_TIME: 300
+        #       N_RADIAL: 480
+        # Do not change a per-radius option between the links of an evaluation that is being continued:
+        # `rescue_interrupted` only resumes a radius whose regenerated input.cgyro matches the one on disk
+        # (MAX_TIME excluded).
+        extraOptions_radial: {}
 
         # Per-iteration SLURM allocation overrides, merged on top of
         # `allocation` key-by-key. Same selector syntax as

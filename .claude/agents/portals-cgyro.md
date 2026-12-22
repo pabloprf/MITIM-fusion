@@ -413,6 +413,11 @@ Verify:
 
 Then write the log line with the numbers that justified it (t, s_acs, other radii, dt drop, flutter share, flux/target).
 
+**The lasting fix for a radius that is slow in every evaluation is in the namelist, and it is the user's to make: recommend it, never apply it.**
+- **Every CGYRO option can differ by radius. In `transport.options.cgyro.run`, a value of `extraOptions` can be a list with one value per predicted radius (`MAX_TIME: [500, 500, 500, 300]`), and `extraOptions_radial` selects radii by position in the plasma and builds that list: `"roa>=0.85": {MAX_TIME: 300}` (coordinates `roa` or `rho`; comparisons `>=`, `<=`, `>`, `<`; the option needs a value in `extraOptions` for the other radii). The same serves a larger `N_RADIAL` or `BOX_SIZE` at the edge.**
+- **Check what a run was given before you judge a radius by another's run length: `sed -n 's/^ *MAX_TIME *= *//p'` on each radius's own `input.cgyro` in the scratch (the probe's `mx`), and the driver log line `[extraOptions_radial] '<key>' -> ...`. The probe's MAX_END (§4.1) is ONE number for the whole run: with per-radius run lengths set it to the largest, or the shorter radii hide behind it and a longer one raises a false `MAXTIME` alert.**
+- **A per-radius change takes effect at the next evaluation. Do not suggest changing any option other than `MAX_TIME` while an evaluation is being continued across links: the in-place rescue resumes a radius only if its regenerated `input.cgyro` is md5-identical (MAX_TIME excluded).**
+
 ### 5.2 A radius stopped advancing (ALERT STALL)
 Check in this order: the job state (`squeue`/`sacct`), the last lines of `out.cgyro.info` and of the element's `slurm_error.dat`, and `df` (quota).
 - **Exit states are rewritten by the watchdog.** A CGYRO that returned 0 without the EXIT line (e.g. `Disk quota exceeded`) now reports rc 1 (`MITIM: cgyro returned 0 but out.cgyro.info has no EXIT line; reporting rc=1` on stderr), so COMPLETED 0:0 no longer hides a crash; a radius stopped and accepted (any `mitim_budget.tag`) reports rc 0 instead of the SIGTERM 143, so sacct FAILED on a stopped radius is not expected.
