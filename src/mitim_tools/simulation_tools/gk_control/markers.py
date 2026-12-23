@@ -11,6 +11,7 @@ DISCARD_TAG = "mitim_discard.tag"        # an extra case stopped below min_time:
 ABORT_TAG = "mitim_abort.tag"            # Cash-Karp abort the guard did not accept: the radius is held, never continued as is
 STOP_REQUEST = "mitim_stop"              # dropped by the scheduler or mitim_kill_cgyro: stop at the next restart write
 GUARD_TOKEN = "GUARD"                    # first word of a BUDGET_TAG written by the cost guard
+LAST_ELEMENT = "mitim_last_element"      # no continuation follows this launch: graceful_stop_before_limit applies to it
 
 # Cost guard files, staged per radius
 GUARD_JSON = "mitim_guard.json"

@@ -27,6 +27,11 @@ DESCRIPTION
 *   📏 **PORTALS-CGYRO options by radius.** `transport.options.cgyro.run.extraOptions_radial` selects radii by position
     (`"roa>=0.85": {MAX_TIME: 300}`; `roa` or `rho`, with `>=`, `<=`, `>`, `<`) and gives them their own CGYRO options, e.g. a
     shorter run or a larger radial box at the edge. A value of `extraOptions` can also be a list with one value per radius.
+*   🛑 **Opt-in PORTALS-CGYRO stops by radius.** `run.graceful_stop_before_limit` stops the last allowed element of a
+    radius at a restart write before its SLURM time limit (time left from `squeue`, margin from the measured restart
+    interval) instead of ending in TIMEOUT. `run.cost_guard.stationary` stops a slow radius once its Qe and Qi are
+    stationary over the last 160 a/cs (halves and slope tests, no flux-ratio clause); such a radius keeps its own std, and
+    the rule works without the rest of the cost guard. Both are off by default.
 
 ### Bug Fixes
 
@@ -62,6 +67,13 @@ DESCRIPTION
 *   🐛 **Optimization and MAESTRO logs survive a resume and can be followed live.** A run resumed without `--cold` (MAESTRO:
     without `--coldstart`) appends to `Outputs/optimization_log.txt` (`maestro.log`) after a "Run resumed" line instead
     of wiping it, and the log is line-buffered: before, it stayed empty until the run ended when the run printed little.
+*   🐛 **NEO and TGLF no longer fail or hang in multi-node allocations with Open MPI 5.** `mpirun` started daemons on the
+    other nodes of the job, and most of several calls started at once died or hung without an error. Each call now keeps
+    them on its own node (`PRTE_MCA_ras/plm=^slurm` on that call only; values you export win), and
+    `call_timeout_seconds` (tglf/neo `run`, default 1800 s) ends a call that still hangs.
+*   🐛 **A repeat after missing outputs re-runs only the radii that lack them.** Before, one failed radius re-ran the whole
+    dispatch and overwrote its own log; that radius's folder (files under 50 MB) is now kept in `failed_attempts/attempt_<k>/`
+    next to the run.
 
 ### Changes for developers (internal execution)
 

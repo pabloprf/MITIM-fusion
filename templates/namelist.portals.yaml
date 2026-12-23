@@ -216,6 +216,12 @@ transport:
       run:
         code_settings: "SAT3"
         extraOptions: {}
+        # (s) wall clock of each single TGLF call (one radius); a call past it is killed with its mpirun and
+        # ranks (GNU timeout, skipped on machines without it, e.g. macOS) and repeated like any radius that
+        # came back without outputs. null = never killed. Each call also carries
+        # PRTE_MCA_ras/PRTE_MCA_plm=^slurm (unless you exported them), so Open MPI 5 keeps its daemons on the
+        # call's own node inside a multi-node allocation instead of hanging there.
+        call_timeout_seconds: 1800
 
       # Kwargs to be passed to the read command
       read: {}
@@ -299,6 +305,12 @@ transport:
 
       run:
         code_settings: "Sonic"
+        # (s) wall clock of each single NEO call (one radius); a call past it is killed with its mpirun and
+        # ranks (GNU timeout, skipped on machines without it, e.g. macOS) and repeated like any radius that
+        # came back without outputs. null = never killed. Each call also carries
+        # PRTE_MCA_ras/PRTE_MCA_plm=^slurm (unless you exported them), so Open MPI 5 keeps its daemons on the
+        # call's own node inside a multi-node allocation instead of hanging there.
+        call_timeout_seconds: 1800
 
       read: {}
 
@@ -563,6 +575,22 @@ transport:
         # naming the radius (dependent chain jobs held), like a held radius (mitim_abort.tag).
         max_continuations_per_rho: 2
 
+        # Graceful stop of the LAST element of a radius before its SLURM time limit: the launch after
+        # which no in-place continuation is issued (the continuation numbered max_continuations_per_rho,
+        # or every launch when that cap is 0 / rescue_interrupted is off) asks for its own stop, like
+        # mitim_kill_cgyro, once the wall time its job has left (squeue %L, read at start and every
+        # 10 min) is within max(min_margin_minutes, restart_intervals x the time between its last two
+        # restart writes); before two writes are seen the margin is min_margin_minutes. It then ends
+        # right after the next restart write (mitim_budget.tag "STOP ... reason=deadline") and counts
+        # as finished at whatever t it reached, also below load_balance.min_time, instead of being
+        # killed by the scheduler and left unfinished. Main radii only; earlier elements still end on
+        # the wall clock and are continued in place. An unknown time left (UNLIMITED, no squeue) means
+        # no stop. The last element carries the file mitim_last_element in its scratch folder.
+        graceful_stop_before_limit:
+          enabled: false
+          restart_intervals: 1.5
+          min_margin_minutes: 10
+
         # Auto stall-detect-and-resubmit. The custom checker classifies each
         # rho on every poll; when a rho has been STALLED (no out.cgyro.timing
         # update for the existing 5-10 min warn threshold) or STALLED_INIT
@@ -730,6 +758,16 @@ transport:
         #   to at least std_floor x |flux| (1 sigma, fraction of the flux itself), so the surrogates
         #   treat the point as direction-only. Simple relax uses the mean and is unaffected.
         #   0 or null keeps the standard error of the mean over the short trace.
+        # stationary: a second stop, with no flux-ratio clause; on its own when enabled above is false (then
+        #   neither the ratio stop nor the abort acceptance runs; the thresholds above still set cost window,
+        #   floor_time and min_time): stop at once
+        #   (tag "GUARD ... reason=stationary") a radius whose cost (as above) is >= its own
+        #   seconds_per_acs while Qe and Qi (those with a positive target) are stationary over the last
+        #   `window` a/cs: mean of the 2nd half of the window within 1 +- halves_tolerance x the mean of
+        #   its 1st half, and |least-squares slope x window span / mean| < slope_tolerance. The window
+        #   must lie past floor_time, t >= min_time (waived as above), and an output whose heat flux is
+        #   exactly zero for every species, field and ky (a record CGYRO wrote empty) inside the window
+        #   blocks the stop. Its fluxes keep their averaging std (no std_floor: the trace is stationary).
         cost_guard:
           enabled: false
           seconds_per_acs: {gpu: 100, cpu: 1000}
@@ -743,6 +781,12 @@ transport:
           abort_flux_ratio: null
           abort_floor_time: null
           std_floor: 0.5
+          stationary:
+            enabled: false
+            seconds_per_acs: {gpu: 100, cpu: 1000}
+            window: 160
+            halves_tolerance: 0.2
+            slope_tolerance: 0.2
 
       read:
         # tmin: left edge of the signal-analysis window.

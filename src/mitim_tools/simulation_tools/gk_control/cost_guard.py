@@ -27,6 +27,9 @@ class CostGuard:
 
     DEFAULTS = {"seconds_per_acs": {"gpu": 100.0, "cpu": 1000.0}, "flux_ratio": 5.0, "min_time": 250.0,
                 "waive_min_time_hours": 12.0, "floor_time": 150.0, "window": 20.0}
+    # second branch (cgyro_guard.stationary_verdict): stop a slow radius whose Qe and Qi are already stationary
+    STATIONARY_DEFAULTS = {"seconds_per_acs": {"gpu": 100.0, "cpu": 1000.0}, "window": 160.0,
+                           "halves_tolerance": 0.2, "slope_tolerance": 0.2}
     FILE, SCRIPT = markers.GUARD_JSON, markers.GUARD_SCRIPT
     TAG_TOKEN = markers.GUARD_TOKEN
 
@@ -44,6 +47,16 @@ class CostGuard:
         # an abort before this time is not judged; null = no floor
         floor = options.get("abort_floor_time")
         self.thresholds["abort_floor_time"] = None if floor is None else float(floor)
+        stationary = options.get("stationary") or {}
+        if stationary.get("enabled", False):
+            # only written when on, so the staged file of a run without it is unchanged
+            st = {**self.STATIONARY_DEFAULTS, **{k: v for k, v in stationary.items() if k != "enabled"}}
+            self.thresholds["stationary"] = {k: float(self.machine_cost(v) if k == "seconds_per_acs" else v) for k, v in st.items()}
+            if not self.enabled:
+                # the stationary stop on its own: neither the ratio stop nor the Cash-Karp abort acceptance
+                self.enabled = True
+                self.thresholds["ratio_rule"] = False
+                self.thresholds["accept_abort"] = False
         self.std_floor = float(options.get("std_floor") or 0.0)
         self.targets_GB = options.get("targets_GB") or {}
         if self.enabled and not self.targets_GB:

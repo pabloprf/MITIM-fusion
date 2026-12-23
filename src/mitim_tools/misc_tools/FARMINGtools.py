@@ -21,7 +21,7 @@ import paramiko
 import numpy as np
 from pathlib import Path
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from mitim_tools.misc_tools import IOtools, CONFIGread, LOGtools
 from mitim_tools.misc_tools.LOGtools import printMsg as print
@@ -548,6 +548,9 @@ class mitim_job:
         # True for codes that may run without srun after a SLURM step refusal (SRUN_SHIM_SCRIPT; NEO sets it)
         self.srun_shim_on_refusal = False
         self._srun_shim_active = False
+        # Optional callable(folders) -> command lines for those folders only (SIMtools sets it from its job script):
+        # a repeat after missing outputs then re-runs only the folders that came back without them
+        self.command_for_folders = None
 
     # The five historical attribute names are views on the spec: external code
     # (SIMtools.load_submission_state, fetch_cgyro_intermediate) assigns them directly,
@@ -1156,6 +1159,10 @@ class mitim_job:
                 elif execution_counter < attempts_execution + refusal_reruns + shim_reruns:
                     print(f"\t* Unexpectedly, the run did not come back with the right outputs... repeating execution ({execution_counter - refusal_reruns - shim_reruns}/{attempts_execution})")
 
+                if execution_counter < attempts_execution + refusal_reruns + shim_reruns and check_if_files_received:
+                    # a refused step leaves no log worth keeping; any other failure does
+                    spec = self._narrow_repeat(spec, check_files_in_folder, execution_counter, keep_failed=not refusals)
+
             if self._srun_shim_active and self.run_in_place:
                 # in place the execution folder is the user's own folder, which keeps nothing of the fallback
                 shutil.rmtree(Path(self.folderExecution) / SRUN_SHIM_FOLDER, ignore_errors=True)
@@ -1507,17 +1514,89 @@ class mitim_job:
         shim.write_text(SRUN_SHIM_SCRIPT)
         shim.chmod(0o755)
 
-        args = dict(self._execution_files_args)
-        command = list(args.pop("command"))
-        command.insert(1, f'export PATH={shlex.quote(str(shim_dir))}:"$PATH"')
-        _, fileSBATCH, fileSHELL = create_slurm_execution_files(command, **args)
-        if not self.run_in_place:
-            for file in (fileSBATCH, fileSHELL):
-                shutil.copy2(file, Path(self.folderExecution) / file.name)
-
         self._srun_shim_active = True
+        self._write_execution_files()
         print(f"\t* SLURM refuses new job steps in this allocation (past its --time-min): re-running the dispatch "
               f"WITHOUT srun (1-task launches run directly; shim in {shim_dir})", typeMsg="w")
+
+    def _write_execution_files(self):
+        '''
+        Rewrite the execution files from _execution_files_args (the srun shim first on PATH, right after the
+        `cd` that follows the modules, when it is active) and put them in the execution folder, so the same
+        `comm` runs the new text.
+        '''
+        args = dict(self._execution_files_args)
+        command = list(args.pop("command"))
+        if self._srun_shim_active:
+            command.insert(1, f'export PATH={shlex.quote(str(Path(self.folderExecution) / SRUN_SHIM_FOLDER))}:"$PATH"')
+        _, fileSBATCH, fileSHELL = create_slurm_execution_files(command, **args)
+        if self.run_in_place:
+            return
+        for file in (fileSBATCH, fileSHELL):
+            if self.ssh is not None:
+                self._sftp_transfer_with_retry('put', file, f"{self.folderExecution}/{file.name}")
+            else:
+                shutil.copy2(file, Path(self.folderExecution) / file.name)
+
+    def missing_folders(self, check_files_in_folder={}, spec=None):
+        '''The folders of `spec` that came back without one of their expected files (check_all_received, per folder).'''
+        spec = self.spec if spec is None else spec
+        return [folder for folder in spec.folders
+                if not (self.folder_local / folder).exists()
+                or any(not (self.folder_local / folder / file).exists() for file in check_files_in_folder.get(folder, []))]
+
+    # Files of a failed folder larger than this stay on the remote (restart blobs), the logs come back
+    FAILED_KEEP_MAX_MB = 50
+
+    def _keep_failed_folders(self, folders, attempt):
+        '''
+        Bring the remote copy of each failed folder (files under FAILED_KEEP_MAX_MB) to
+        <folder_local parent>/failed_attempts/attempt_<attempt>/, before a repeat overwrites its logs. The parent,
+        because folder_local (tmp_<code>) is wiped after the run. Best effort: a failure here never stops the repeat.
+        '''
+        dest = self.folder_local.parent / "failed_attempts" / f"attempt_{attempt}"
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+            names = " ".join(shlex.quote(str(f)) for f in folders)
+            tarball = "mitim_failed.tar.gz"
+            self.execute(f"cd {shlex.quote(str(self.folderExecution))} && find {names} -type f -size -{self.FAILED_KEEP_MAX_MB}M "
+                         f"| tar -czf {tarball} -T - && echo ok", printYN=False)
+            local = dest / tarball
+            if self.ssh is not None:
+                self._sftp_transfer_with_retry('get', f"{self.folderExecution}/{tarball}", local)
+            else:
+                shutil.copy2(Path(self.folderExecution) / tarball, local)
+            with tarfile.open(local) as tar:
+                tar.extractall(dest)
+            local.unlink(missing_ok=True)
+            self.execute(f"rm -f {shlex.quote(str(self.folderExecution))}/{tarball}", printYN=False)
+            print(f"\t* Kept what the failed folder(s) left (logs included) in {dest}", typeMsg="i")
+        except Exception as exc:
+            print(f"\t* Could not keep the failed folder(s) before the repeat ({exc}); repeating anyway", typeMsg="w")
+
+    def _narrow_repeat(self, spec, check_files_in_folder, attempt, keep_failed=True):
+        '''
+        Before a repeat: keep what the failed folders left, and when some folders did come back complete, rewrite
+        the execution files to run only the others. Returns the spec of the repeat (the missing folders only), or
+        the same spec when the whole dispatch has to run again.
+        '''
+        missing = self.missing_folders(check_files_in_folder, spec)
+        if not missing:
+            return spec
+        if keep_failed:
+            self._keep_failed_folders(missing, attempt)
+        can_narrow = (self.command_for_folders is not None and self.scheduler is None
+                      and hasattr(self, "_execution_files_args") and len(missing) < len(spec.folders))
+        if not can_narrow:
+            return spec
+        self._execution_files_args["command"] = ([self._execution_files_args["command"][0]]
+                                                 + list(self.command_for_folders(missing)))
+        self._write_execution_files()
+        print(f"\t* {len(spec.folders) - len(missing)} folder(s) came back complete and are kept; "
+              f"the repeat runs only {len(missing)}: {', '.join(str(f) for f in missing)}", typeMsg="w")
+        return replace(spec, folders=list(missing),
+                       selective={f: v for f, v in spec.selective.items() if f in missing},
+                       check_in_folder={f: v for f, v in spec.check_in_folder.items() if f in missing})
 
     def execute(self, command_str, log_file=None, **kwargs):
 

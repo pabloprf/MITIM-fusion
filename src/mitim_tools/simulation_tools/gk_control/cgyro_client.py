@@ -28,15 +28,17 @@ class GKRunControl:
     _custom_check_callback = staticmethod(cgyro_per_task_callback)
 
     # Thin wrapper: capture preprocess_options / load_balance and delegate to the generic run()
-    def run(self, *args, preprocess_options=None, load_balance=None, cost_guard=None, **kwargs):
+    def run(self, *args, preprocess_options=None, load_balance=None, cost_guard=None, graceful_stop_before_limit=None, **kwargs):
         '''
         load_balance: {'strategy': None | 'wall_budget' | 'extra_points', 'minutes_per_call': float, 'min_time': float}
         (namelist transport.options.cgyro.run.load_balance); see Watchdog and _extra_point_hooks.
         cost_guard: namelist transport.options.cgyro.run.cost_guard plus 'targets_GB'; see CostGuard.
+        graceful_stop_before_limit: namelist transport.options.cgyro.run.graceful_stop_before_limit; see Watchdog.
         '''
         self._preprocess_options = preprocess_options
         self._load_balance = load_balance
         self._cost_guard = CostGuard(cost_guard)
+        self._graceful_stop = graceful_stop_before_limit
         # extra cases of a timed-out radius can wait for the next submission only if that one continues
         # it in place and reads this submission's ledger back (ArrayExtraPoints hand over)
         self._rescue_interrupted = bool(kwargs.get("rescue_interrupted", False))
@@ -53,6 +55,7 @@ class GKRunControl:
             self._preprocess_options = None
             self._load_balance = None
             self._cost_guard = None
+            self._graceful_stop = None
             self._extra_point_n = None
             self._allocation = None
             self._rescue_interrupted = False

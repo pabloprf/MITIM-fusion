@@ -221,6 +221,8 @@ class gyrokinetic_model:
             "max_resubmits_per_rho":      run_options.get("max_resubmits_per_rho", 1),
             # In-link continuation of wall-hit radii (StallRescuer): only with rescue_interrupted
             "max_continuations_per_rho":  run_options.get("max_continuations_per_rho", 2) if run_options.get("rescue_interrupted", False) else 0,
+            # the continuation after which no other follows is flagged for graceful_stop_before_limit
+            "graceful_stop_before_limit": bool((run_options.get("graceful_stop_before_limit") or {}).get("enabled", False)),
         }
 
         forwardable = _forwardable_kwargs(
@@ -305,6 +307,10 @@ class gyrokinetic_model:
         for i, rho in enumerate(ctx.rho_locations):
             tag = self.folder / ctx.subfolder_name / f"{markers.BUDGET_TAG}_{rho:.4f}"
             if not (tag.is_file() and CGYROtools.CostGuard.stopped(tag.read_text())):
+                continue
+            if "reason=stationary" in tag.read_text():
+                # a stationary trace is a measurement in its own right: its averaging std stands
+                print(f"\t- rho = {rho:.4f} was stopped by cost_guard once stationary ({tag.read_text().strip()})", typeMsg='w')
                 continue
             print(f"\t- rho = {rho:.4f} was stopped by cost_guard ({tag.read_text().strip()}); "
                   "its fluxes are whatever the averaging makes of the shorter trace"

@@ -58,13 +58,14 @@ class TGLF(SIMtools.mitim_simulation, GACODEinprocess.TGLFInProcess):
         # In-process result cache (lazy-init via mixin); harmless when not used.
         self._init_inprocess()
 
-        def code_call(folder, p, n = 1, additional_command="", **kwargs):
-            return f"tglf -e {folder} -n {n} -p {p} {additional_command}"
+        def code_call(folder, p, n=1, additional_command="", timeout_seconds=None, **kwargs):
+            return SIMtools.one_node_gacode_call("tglf", folder, n, p, additional_command, timeout_seconds)
 
         self.run_specifications = {
             'code': 'tglf',
             'input_file': 'input.tglf',
             'code_call': code_call,
+            'call_timeout_seconds': 1800,  # each call killed after this (run kwarg call_timeout_seconds, None = never)
             'control_function': GACODEdefaults.addTGLFcontrol,
             'controls_file': 'input.tglf.controls',
             'state_converter': 'to_tglf',
