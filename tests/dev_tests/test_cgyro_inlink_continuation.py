@@ -388,6 +388,41 @@ def test_prep_rescue_stops_at_the_cap():
     print("PASS test_prep_rescue_stops_at_the_cap")
 
 
+def test_last_continuation_carries_the_graceful_flag():
+    '''graceful_stop_before_limit on: the continuation numbered max_continuations_per_rho (2) gets
+    markers.LAST_ELEMENT in its folder, the one before has it removed; off: no flag command at all.'''
+    flag = f'"/scratch/test/{FOLDER}/{markers.LAST_ELEMENT}"'
+    for graceful in (False, True):
+        sim = FakeSim()
+        sim.auto_resubmit_settings["graceful_stop_before_limit"] = graceful
+        job = sim.simulation_job
+        job.sacct["12345_2"] = "TIMEOUT"
+        poll(sim, row("STALLED", 400))
+        assert len(job.resubmits) == 1
+        (write,) = job.commands("cat > ")
+        assert write.endswith(f"\nrm -f {flag}") if graceful else markers.LAST_ELEMENT not in write, write
+        assert abs(key(job.remote_input, "MAX_TIME") - 360.0) < 1e-6, "the input itself is written as before"
+
+        job.sacct["67890"] = "TIMEOUT"
+        job.t_tag, job.t_end_file, job.next_jobid = "480.0", "67890_0 600", "67891"
+        poll(sim, row("STALLED", 400))
+        write = job.commands("cat > ")[-1]
+        assert job.resubmits[-1][1] == "_continue_rho_0.6712_c2"
+        assert write.endswith(f"\necho 1 > {flag}") if graceful else markers.LAST_ELEMENT not in write, write
+
+    # the next driver link continues the radius as its last allowed continuation: the flag is staged with the input
+    entry = {"n_attempts": 0, "child_jobids": [], "last_action_at": None, "status": "active", "continuation_jobids": ["67890"]}
+    for graceful, n_before, expected in ((True, 1, True), (True, 0, False), (False, 1, False)):
+        sim, tmp = _interrupted_sim({FOLDER: dict(entry, continuation_jobids=["67890"] * n_before)}, in_queue=[])
+        sim.auto_resubmit_settings["graceful_stop_before_limit"] = graceful
+        rescue.rescue_interrupted_runs(sim, {"rescue_interrupted": True}, [tmp], [FOLDER], "input.cgyro")
+        assert sim._rescued_in_place == [FOLDER]
+        flag_file = tmp / markers.LAST_ELEMENT
+        # not the last: an empty flag, which overwrites a stale one remotely; knob off: no file at all
+        assert (flag_file.read_text() if flag_file.exists() else None) == ("1\n" if expected else "" if graceful else None), (graceful, n_before)
+    print("PASS test_last_continuation_carries_the_graceful_flag")
+
+
 if __name__ == "__main__":
     test_timeout_with_tag_continues_to_original_t_end()
     test_restart_step_follows_the_trim_and_t_end_fallback()
@@ -402,3 +437,4 @@ if __name__ == "__main__":
     test_cap_holds_across_driver_links()
     test_no_second_job_in_a_folder_that_runs()
     test_prep_rescue_stops_at_the_cap()
+    test_last_continuation_carries_the_graceful_flag()

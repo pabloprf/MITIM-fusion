@@ -405,7 +405,7 @@ def test_watchdog_accepts_abort():
 
 def test_std_floor():
     '''The transport layer raises every turbulent std of a guard-stopped radius to std_floor x |flux|
-    and leaves the other radii, and a radius stopped by hand (STOP tag), untouched.'''
+    and leaves the other radii, a radius stopped by hand (STOP tag) and a stationary guard stop untouched.'''
     root = Path(tempfile.mkdtemp())
     try:
         rhos = [0.5, 0.65, RHO]
@@ -413,6 +413,8 @@ def test_std_floor():
         sub.mkdir()
         (sub / f"mitim_budget.tag_{RHO:.4f}").write_text("GUARD t=77 ratio=8.0x_QeGB reason=cash_karp_abort elapsed=10s\n")
         (sub / "mitim_budget.tag_0.6500").write_text("STOP t=300 elapsed=10s budget=0s min_time=0\n")
+        # a stationary guard stop keeps its averaging std
+        (sub / "mitim_budget.tag_0.5000").write_text("GUARD t=400 cost=150s_per_acs reason=stationary QeGB:halves=1.00,drift=0.00 elapsed=10s\n")
 
         model = transport_cgyro.gyrokinetic_model.__new__(transport_cgyro.gyrokinetic_model)
         model.folder = root
@@ -436,6 +438,104 @@ def test_std_floor():
     print("PASS test_std_floor")
 
 
+STATIONARY = {"stationary": {"enabled": True, "seconds_per_acs": 100.0}}
+
+
+def _zero_record(d, k):
+    '''Every value of output k of a _fake_radius flux file (float32, 4 moments) set to exactly zero.'''
+    data = array.array("f")
+    data.frombytes((d / "bin.cgyro.ky_flux").read_bytes())
+    per_record = N_SPECIES * 4 * N_FIELD * N_N
+    data[k * per_record:(k + 1) * per_record] = array.array("f", [0.0] * per_record)
+    (d / "bin.cgyro.ky_flux").write_bytes(data.tobytes())
+
+
+def test_stationary_rule():
+    '''The stationary branch (cost_guard.stationary, defaults window 160 a/cs, both tolerances 0.2): stops a
+    slow radius near target whose Qe and Qi no longer move; every clause on its own.'''
+    root = Path(tempfile.mkdtemp())
+    try:
+        near = dict(nt=400, qe=11.0, qi=11.0)
+        v = guard.verdict(str(_fake_radius(root / "fires", options=STATIONARY, **near)))
+        assert v.startswith("STOP ") and "reason=stationary" in v and "QeGB:halves=1.00,drift=0.00" in v, v
+        assert "ratio=" not in v, "no flux-ratio clause"
+
+        # off: the verdict is the ratio rule's, byte for byte
+        v_off = guard.verdict(str(_fake_radius(root / "off", **near)))
+        assert v_off == "WAIT t=400 cost=600s_per_acs remaining=8.3h ratio=1.1x_QeGB", v_off
+        assert "stationary" not in json.loads((root / "off" / guard.FILE).read_text())
+
+        # cheap: both rules wait
+        v = guard.verdict(str(_fake_radius(root / "cheap", cost=50.0, options=STATIONARY, **near)))
+        assert v.startswith("WAIT ") and "| stationary: t=400 cost=50s_per_acs" in v and "halves" not in v, v
+
+        # window not past floor_time (200 - 160 < 50)
+        v = guard.verdict(str(_fake_radius(root / "short", options=STATIONARY, **dict(near, nt=200))))
+        assert v.startswith("WAIT ") and "window=160_not_past_floor_time" in v, v
+
+        # Qi drifting 30% over the window: halves pass (1.14), slope fails (0.26)
+        d = _fake_radius(root / "drift", options=STATIONARY, **near)
+        _ramp(d, 400, 160, 10.0, 13.0)
+        v = guard.verdict(str(d))
+        assert v.startswith("WAIT ") and "QiGB:halves=1.14,drift=0.26" in v, v
+
+        # Qi by quarters 1, 0.4, 1.6, 0.6 x 11: slope ~0, halves 1.57
+        d = _fake_radius(root / "halves", options=STATIONARY, **near)
+        for n_last, f in ((160, 1.0), (120, 0.4), (80, 1.6), (40, 0.6)):
+            _burst(d, 400, n_last, 11.0 * f)
+        v = guard.verdict(str(d))
+        assert v.startswith("WAIT ") and "QiGB:halves=1.57,drift=0.0" in v, v
+
+        # an all-zero output inside the window blocks the stop; outside it, it does not
+        d = _fake_radius(root / "zero", options=STATIONARY, **near)
+        _zero_record(d, 350)
+        v = guard.verdict(str(d))
+        assert v.startswith("WAIT ") and "zero_rows=1" in v, v
+        d = _fake_radius(root / "zero_old", options=STATIONARY, **near)
+        _zero_record(d, 100)
+        assert guard.verdict(str(d)).startswith("STOP "), "a zero record before the window is not in it"
+
+        # below min_time (250) it waits, as the ratio stop does
+        v = guard.verdict(str(_fake_radius(root / "early", options={**STATIONARY, "floor_time": 10.0}, **dict(near, nt=220, t_end=230))))
+        assert v.startswith("WAIT ") and "t<min_time" in v, v
+
+        # the ratio rule keeps its verdicts when the branch is on
+        a = guard.verdict(str(_fake_radius(root / "ratio_on", options=STATIONARY)))
+        b = guard.verdict(str(_fake_radius(root / "ratio_off")))
+        assert a == b and a.startswith("STOP ") and "reason=stationary" not in a, (a, b)
+
+        # stationary on its own (cost_guard.enabled false): staged, without the ratio stop or the abort acceptance
+        alone = {"enabled": False, **STATIONARY}
+        cg = CGYROtools.CostGuard({"targets_GB": {RHO: TARGETS}, **alone})
+        assert cg.enabled and cg.thresholds["ratio_rule"] is False and cg.thresholds["accept_abort"] is False
+        v = guard.verdict(str(_fake_radius(root / "alone_fires", options=alone, **near)))
+        assert v.startswith("STOP ") and "reason=stationary" in v, v
+        # far above target (the ratio rule would stop it) but drifting: alone, it waits
+        d = _fake_radius(root / "alone_ratio", options=alone)
+        _ramp(d, 300, 160, 60.0, 90.0)
+        v = guard.verdict(str(d))
+        assert v.startswith("WAIT ") and "ratio=" not in v, v
+        # both off: nothing staged
+        assert not CGYROtools.CostGuard({"enabled": False, "targets_GB": {RHO: TARGETS}}).enabled
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("PASS test_stationary_rule")
+
+
+def test_watchdog_stationary_stop():
+    '''The watchdog writes a stationary guard stop like any guard stop: GUARD ... reason=stationary, accepted.'''
+    d = Path(tempfile.mkdtemp())
+    try:
+        _fake_radius(d, nt=400, qe=11.0, qi=11.0, options=STATIONARY)
+        subprocess.run(["bash", "-c", _watchdog(d, "sleep 600")], timeout=90)
+        tag = (d / "mitim_budget.tag").read_text()
+        assert tag.startswith("GUARD t=400 ") and "reason=stationary" in tag, tag
+        assert CGYROtools.CostGuard.stopped(tag) and _finished(d)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    print("PASS test_watchdog_stationary_stop")
+
+
 if __name__ == "__main__":
     test_flux_reader()
     test_stop_rule()
@@ -447,4 +547,6 @@ if __name__ == "__main__":
     test_watchdog_accepts_abort()
     test_watchdog_stops_at_once()
     test_watchdog_leaves_the_rest_alone()
+    test_stationary_rule()
+    test_watchdog_stationary_stop()
     print("\nALL PASS")

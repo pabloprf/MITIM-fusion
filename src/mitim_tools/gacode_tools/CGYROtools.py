@@ -442,9 +442,11 @@ class CGYRO(GKRunControl, SIMtools.mitim_simulation, SIMplot.GKplotting):
                                resolved=resolved, cpus_per_node=self._allocation_cpus_per_node(),
                                omp_threads_cpu=(getattr(self, "_allocation", None) or {}).get("omp_threads_cpu"))
         guard = getattr(self, "_cost_guard", None)
+        # without in-place continuations every launch of a radius is its last one
+        cap = int((getattr(self, "auto_resubmit_settings", None) or {}).get("max_continuations_per_rho", 0) or 0)
         return body.build(Watchdog.from_load_balance(
             f"{p}/{folder}", getattr(self, "_load_balance", None), mode=watchdog, template=self._WALL_BUDGET_WATCHDOG,
-            guard=guard is not None and guard.enabled))
+            guard=guard is not None and guard.enabled, graceful=getattr(self, "_graceful_stop", None), graceful_every_launch=cap == 0))
 
     def _restart_retrieval(self, only_minimal_files):
         '''

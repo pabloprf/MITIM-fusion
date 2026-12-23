@@ -33,13 +33,14 @@ class NEO(SIMtools.mitim_simulation, GACODEinprocess.NEOInProcess):
         # In-process result cache (lazy-init via mixin); harmless when not used.
         self._init_inprocess()
 
-        def code_call(folder, n, p, additional_command="", **kwargs):
-            return f"neo -e {folder} -n {n} -p {p} {additional_command}"
+        def code_call(folder, p, n=1, additional_command="", timeout_seconds=None, **kwargs):
+            return SIMtools.one_node_gacode_call("neo", folder, n, p, additional_command, timeout_seconds)
 
         self.run_specifications = {
             'code': 'neo',
             'input_file': 'input.neo',
             'code_call': code_call,
+            'call_timeout_seconds': 1800,  # each call killed after this (run kwarg call_timeout_seconds, None = never)
             'control_function': GACODEdefaults.addNEOcontrol,
             'controls_file': 'input.neo.controls',
             'state_converter': 'to_neo',

@@ -262,7 +262,7 @@ def _fake_sim(run_type, finished, rels):
         tmpFolder=Path("/nonexistent"), files_to_retrieve=[], optional_files_to_retrieve=[])
 
     def record(name, ret=None):
-        def f(*args):
+        def f(*args, **kwargs):
             calls[name] = args
             return ret
         return f

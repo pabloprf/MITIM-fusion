@@ -6,6 +6,8 @@ next to the mitim_guard.json that CGYROtools.CostGuard staged (thresholds + turb
 radius). Standard library only, Python >= 3.6. It prints ONE line and never raises:
 
     STOP t=.. cost=.. remaining=.. ratio=.. late/early=..    the radius is not worth its wall time
+    STOP t=.. cost=.. remaining=.. reason=stationary ..      (stationary branch, when staged) slow, and its
+                                               Qe and Qi have stopped moving: more wall time adds nothing
     WAIT ...                                   anything else, including "cannot tell"
 
 With `--abort` (run once, after CGYRO ended on the Cash-Karp abort) it judges whether that abort
@@ -114,8 +116,47 @@ def flux_file(folder, n_n):
 
 
 def heat_fluxes(folder, nt, nwin):
+    '''{"QeGB": mean, "QiGB": mean} over the last `nwin` records of the flux file (_flux_window).'''
+    data, nwin, (n_species, n_moment, n_field, n_n) = _flux_window(folder, nt, nwin)
+    record = n_species * n_moment * n_field * n_n
+    q_species = [0.0] * n_species
+    for k in range(nwin):
+        for i_n in range(n_n):
+            for i_field in range(n_field):
+                base = k * record + n_species * (1 + n_moment * (i_field + n_field * i_n))
+                for i_species in range(n_species):
+                    q_species[i_species] += data[base + i_species]
+    q_species = [q / nwin for q in q_species]
+    return {"QeGB": q_species[-1], "QiGB": sum(q_species[:-1])}
+
+
+def heat_flux_series(folder, nt, nwin):
     '''
-    {"QeGB": mean, "QiGB": mean} over the last `nwin` records of the flux file.
+    {"QeGB": [..], "QiGB": [..]} of each of the last `nwin` records, oldest first, and the number of
+    those records whose energy flux is exactly zero for every species, field and ky (an output CGYRO
+    wrote empty, not a quiet flux; after the ky_cflux -> ky_flux fallback of _flux_window).
+    '''
+    data, nwin, (n_species, n_moment, n_field, n_n) = _flux_window(folder, nt, nwin)
+    record = n_species * n_moment * n_field * n_n
+    series, zero_rows = {"QeGB": [], "QiGB": []}, 0
+    for k in range(nwin):
+        q_species = [0.0] * n_species
+        nonzero = False
+        for i_n in range(n_n):
+            for i_field in range(n_field):
+                base = k * record + n_species * (1 + n_moment * (i_field + n_field * i_n))
+                for i_species in range(n_species):
+                    q_species[i_species] += data[base + i_species]
+                    nonzero = nonzero or data[base + i_species] != 0.0
+        zero_rows += not nonzero
+        series["QeGB"].append(q_species[-1])
+        series["QiGB"].append(sum(q_species[:-1]))
+    return series, zero_rows
+
+
+def _flux_window(folder, nt, nwin):
+    '''
+    (values, nwin, (n_species, n_moment, n_field, n_n)) of the last `nwin` records of the flux file.
 
     One record per output holds (n_species, n_moment, n_field, n_n) in Fortran order; moment 1 is
     the energy flux. Precision (4 or 8 bytes) and the number of moments (3, or 4 with the exchange)
@@ -146,16 +187,7 @@ def heat_fluxes(folder, nt, nwin):
                 block = slice(k * record, (k + 1) * record)
                 if not any(data[block]) and any(fallback[block]):
                     data[block] = fallback[block]
-
-    q_species = [0.0] * n_species
-    for k in range(nwin):
-        for i_n in range(n_n):
-            for i_field in range(n_field):
-                base = k * record + n_species * (1 + n_moment * (i_field + n_field * i_n))
-                for i_species in range(n_species):
-                    q_species[i_species] += data[base + i_species]
-    q_species = [q / nwin for q in q_species]
-    return {"QeGB": q_species[-1], "QiGB": sum(q_species[:-1])}
+    return data, nwin, (n_species, n_moment, n_field, n_n)
 
 
 def _records(path, start, n, record, nbytes):
@@ -181,26 +213,43 @@ def flux_outputs(t, floor_time):
 def verdict(folder):
     with open(os.path.join(folder, FILE)) as f:
         g = json.load(f)
+    # ratio_rule false: cost_guard off with only its stationary branch on
+    if not g.get("ratio_rule", True):
+        return stationary_verdict(folder, g)
+    v = ratio_verdict(folder, g)
+    # a radius continued in place may carry a file staged before the stationary branch existed
+    if v.startswith("STOP") or not g.get("stationary"):
+        return v
+    s = stationary_verdict(folder, g)
+    return s if s.startswith("STOP") else v + " | stationary: " + s[len("WAIT "):]
 
+
+def window_cost(t, totals, window):
+    '''
+    [s per a/cs] over the outputs of the last `window` a/cs (None when the trace is shorter): the mean TOTAL
+    over the output spacing, the smaller of the whole window and its last quarter, so a radius whose
+    cost is coming back down is left alone.
+    '''
+    t_now = t[-1]
+    nwin = sum(1 for ti in t if ti > t_now - window)
+    if len(t) <= nwin or len(totals) < nwin:
+        return None
+    dt_output = (t_now - t[-1 - nwin]) / nwin
+    nrecent = max(1, nwin // 4)
+    return min(sum(totals[-nwin:]) / nwin, sum(totals[-nrecent:]) / nrecent) / dt_output
+
+
+def ratio_verdict(folder, g):
     t, totals = simulated_times(folder), timing_totals(folder)
     if not t or not totals:
         return "WAIT no output rows yet"
     t_now = t[-1]
 
     # Window: the outputs of the last `window` a/cs
-    nwin = sum(1 for ti in t if ti > t_now - g["window"])
-    if len(t) <= nwin or len(totals) < nwin:
+    cost = window_cost(t, totals, g["window"])
+    if cost is None:
         return "WAIT t={:g} trace shorter than the {:g} a/cs window".format(t_now, g["window"])
-    dt_output = (t_now - t[-1 - nwin]) / nwin
-
-    # A radius whose cost is coming back down is left alone: the last quarter must be slow too
-    nrecent = max(1, nwin // 4)
-    cost = min(sum(totals[-nwin:]) / nwin, sum(totals[-nrecent:]) / nrecent) / dt_output
-
-    t_end = end_time(folder)
-    remaining_h = None if t_end is None else max(t_end - t_now, 0.0) * cost / 3600.0
-    status = "t={:g} cost={:.0f}s_per_acs remaining={}".format(
-        t_now, cost, "NA" if remaining_h is None else "{:.1f}h".format(remaining_h))
+    status, remaining_h = _cost_status(folder, t_now, cost)
 
     if cost < g["seconds_per_acs"]:
         return "WAIT " + status
@@ -229,6 +278,71 @@ def verdict(folder):
         stop = growth is not None and abs(growth - 1.0) <= g.get("rising_tolerance", 0.1)
     elif stretch < g["window"]:
         status += " stretch={:g}<window".format(stretch)
+    return ("STOP " if stop else "WAIT ") + status
+
+
+def _cost_status(folder, t_now, cost):
+    t_end = end_time(folder)
+    remaining_h = None if t_end is None else max(t_end - t_now, 0.0) * cost / 3600.0
+    status = "t={:g} cost={:.0f}s_per_acs remaining={}".format(
+        t_now, cost, "NA" if remaining_h is None else "{:.1f}h".format(remaining_h))
+    return status, remaining_h
+
+
+def stationary_verdict(folder, g):
+    '''
+    Stationary branch (g["stationary"]): STOP a radius costing >= its seconds_per_acs (the cost of
+    ratio_verdict) whose Qe and Qi are stationary over the last `window` a/cs, whatever their ratio to
+    target. Over that window, for each heat flux with a positive target (as the ratio stop):
+        mean of the 2nd half / mean of the 1st half within 1 +- halves_tolerance, and
+        |slope x span / mean| < slope_tolerance, slope of the least-squares line through the window
+        and span its length in t,
+    with the window past floor_time, t >= min_time (waived as in ratio_verdict), and no all-zero flux
+    record in it (heat_flux_series). A non-positive mean is never stationary.
+    '''
+    st = g["stationary"]
+    t, totals = simulated_times(folder), timing_totals(folder)
+    if not t or not totals:
+        return "WAIT no output rows yet"
+    t_now = t[-1]
+    cost = window_cost(t, totals, g["window"])
+    if cost is None:
+        return "WAIT t={:g} trace shorter than the {:g} a/cs window".format(t_now, g["window"])
+    status, remaining_h = _cost_status(folder, t_now, cost)
+    status += " reason=stationary"
+    if cost < st["seconds_per_acs"]:
+        return "WAIT " + status
+    window = st["window"]
+    if t_now - window < max(g["floor_time"], t[0]):
+        return "WAIT " + status + " window={:g}_not_past_floor_time".format(window)
+    waived = remaining_h is not None and remaining_h >= g["waive_min_time_hours"]
+    if not (t_now >= g["min_time"] or waived):
+        return "WAIT " + status + " t<min_time"
+
+    series, zero_rows = heat_flux_series(folder, len(t), sum(1 for ti in t if ti > t_now - window))
+    if zero_rows:
+        return "WAIT " + status + " zero_rows={}".format(zero_rows)
+    channels = [k for k in ("QeGB", "QiGB") if g["targets_GB"].get(k, 0.0) > 0.0]
+    if not channels:
+        return "WAIT " + status + " no positive heat-flux target"
+
+    stop = True
+    for k in channels:
+        y = series[k]
+        n = len(y)
+        x = t[-n:]
+        if n < 4:
+            return "WAIT " + status + " too few outputs in the window"
+        half = n // 2
+        early, late, mean = sum(y[:half]) / half, sum(y[half:]) / (n - half), sum(y) / n
+        xm = sum(x) / n
+        slope = sum((xi - xm) * (yi - mean) for xi, yi in zip(x, y)) / sum((xi - xm) ** 2 for xi in x)
+        halves = late / early if early > 0.0 else None
+        drift = abs(slope * (x[-1] - x[0]) / mean) if mean > 0.0 else None
+        status += " {}:halves={},drift={}".format(k, "NA" if halves is None else "{:.2f}".format(halves),
+                                                 "NA" if drift is None else "{:.2f}".format(drift))
+        stop = (stop and halves is not None and abs(halves - 1.0) <= st["halves_tolerance"]
+                and drift is not None and drift < st["slope_tolerance"])
     return ("STOP " if stop else "WAIT ") + status
 
 

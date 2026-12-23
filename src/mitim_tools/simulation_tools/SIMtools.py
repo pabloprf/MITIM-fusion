@@ -200,6 +200,26 @@ def _background_job_block(command, indent="    "):
     '''
     return f"{indent}{{\n{command.rstrip(chr(10))}\n{indent}}} &\n"
 
+# Open MPI 5 `mpirun` (gacode exec scripts such as PIXI_OPENMP) inside a SLURM allocation reads the allocation and
+# starts its prted daemons as SLURM steps, also on the other nodes of a multi-node job; several started at once can
+# hang there with no error line. These keep the daemons of a one-node call (TGLF, NEO) on its own node; a value the
+# user exported wins. Open MPI 4 and srun-based launchers do not read them.
+ONE_NODE_MPI_ENV = 'PRTE_MCA_ras="${PRTE_MCA_ras:-^slurm}" PRTE_MCA_plm="${PRTE_MCA_plm:-^slurm}"'
+
+
+def one_node_gacode_call(code, folder, n, p, additional_command="", timeout_seconds=None):
+    '''
+    Launch line of a gacode code whose every call runs on one node (tglf, neo): `<code> -e folder -n n -p p`
+    with ONE_NODE_MPI_ENV, and, with timeout_seconds, under GNU timeout (it signals its whole process group,
+    so mpirun and the ranks go too; skipped on machines without the command, e.g. macOS). A call that timed
+    out leaves no outputs, so it is repeated like any radius that came back without them.
+    '''
+    prefix = ONE_NODE_MPI_ENV
+    if timeout_seconds:
+        prefix += f' $(command -v timeout >/dev/null 2>&1 && echo "timeout --kill-after=30 {int(timeout_seconds)}")'
+    return f"{prefix} {code} -e {folder} -n {n} -p {p} {additional_command}"
+
+
 def slurm_allocation_hostnames():
     '''Nodes of the SLURM allocation this process runs in ([] outside SLURM).'''
     nodelist = os.environ.get("SLURM_JOB_NODELIST") or os.environ.get("SLURM_NODELIST")
@@ -226,9 +246,11 @@ def _stash_staged_inputs(folders, tmpFolder):
     return stash
 
 
-def _restore_staged_inputs(folders, stash):
-    '''Put back, from the stash, every staged folder a failed retrieval removed or emptied.'''
+def _restore_staged_inputs(folders, stash, only=None):
+    '''Put back, from the stash, every staged folder a failed retrieval removed or emptied (only those in `only`, if given).'''
     for i, folder in enumerate(folders):
+        if only is not None and folder not in only:
+            continue
         kept = stash / str(i)
         if kept.is_dir():
             shutil.rmtree(folder, ignore_errors=True)
@@ -299,9 +321,11 @@ class JobScript:
     empty. `folders` are the execution folders relative to the scratch root, in staging order.
     '''
 
-    def __init__(self, folders, code_call, resources_per_call, exec_folder):
+    def __init__(self, folders, code_call, resources_per_call, exec_folder, call_kwargs=None):
         self.folders = list(folders)
         self.code_call = code_call
+        # extra code_call kwargs of every call (timeout_seconds); only codes that take them get any
+        self.call_kwargs = dict(call_kwargs or {})
         self.resources_per_call = resources_per_call
         self.exec_folder = exec_folder
         self.per_folder_commands = {}
@@ -311,8 +335,16 @@ class JobScript:
     def _build(self):
         raise NotImplementedError
 
+    def for_folders(self, folders):
+        '''The same script for a subset of its folders (a repeat of only the calls that came back without outputs).'''
+        subset = copy.copy(self)
+        subset.folders = [folder for folder in self.folders if folder in set(folders)]
+        subset.per_folder_commands, subset.array_index_by_folder = {}, {}
+        subset.command = subset._build()
+        return subset
+
     def _call(self, folder, **kwargs):
-        return self.code_call(folder=folder, n=self.resources_per_call, p=self.exec_folder, **kwargs)
+        return self.code_call(folder=folder, n=self.resources_per_call, p=self.exec_folder, **self.call_kwargs, **kwargs)
 
 
 class BashScript(JobScript):
@@ -322,10 +354,10 @@ class BashScript(JobScript):
     pin call k to its own node(s) (CGYRO does).
     '''
 
-    def __init__(self, folders, code_call, resources_per_call, exec_folder, max_parallel=1, hosts=()):
+    def __init__(self, folders, code_call, resources_per_call, exec_folder, max_parallel=1, hosts=(), call_kwargs=None):
         self.max_parallel = max_parallel
         self.hosts = list(hosts)
-        super().__init__(folders, code_call, resources_per_call, exec_folder)
+        super().__init__(folders, code_call, resources_per_call, exec_folder, call_kwargs=call_kwargs)
 
     def _build(self):
         command = "#!/usr/bin/env bash\n"
@@ -634,6 +666,7 @@ class _RunSettings:
     tmpFolder: Path
     files_to_retrieve: list
     optional_files_to_retrieve: list
+    call_timeout_seconds: object = None
 
 
 class mitim_simulation:
@@ -1064,7 +1097,7 @@ class mitim_simulation:
         self._prepare_job(folders, folders_red, script, resolved, settings)
 
         if settings.run_type.blocking:
-            self._dispatch_blocking(code_executor, folders, settings)
+            self._dispatch_blocking(code_executor, folders, settings, folders_red=folders_red, script=script, resolved=resolved)
             if retrieve_now:
                 # Results are local already: check()/fetch() see "not run" and return
                 self.simulation_job = None
@@ -1117,6 +1150,8 @@ class mitim_simulation:
             # Best-effort retrievals: tarred if present on the remote, but their absence only
             # emits a warning (no 60s retry, no cold-start trigger)
             optional_files_to_retrieve=list(self.output_files_simulation.get("optional", [])),
+            # wall clock of each single call (tglf, neo), None = never killed
+            call_timeout_seconds=kwargs_run.get("call_timeout_seconds", self.run_specifications.get("call_timeout_seconds")),
         )
 
     def _stage_inputs(self, plan, settings):
@@ -1230,13 +1265,14 @@ class mitim_simulation:
         code = settings.code.upper()
         total_cores_required = int(settings.resources_per_call) * len(folders_red)
         exec_folder = self.simulation_job.folderExecution
+        call_kwargs = {"timeout_seconds": settings.call_timeout_seconds} if settings.call_timeout_seconds else {}
 
         if submission_type is SubmissionType.BASH:
             max_parallel_execution = max(1, resolved.concurrency)
             n_sequential = -(-len(folders_red) // max_parallel_execution)  # ceil division
             print(f"\t- {code} will be executed as bash script (total cores: {total_cores_required},  cores per simulation: {settings.resources_per_call}). MITIM will launch {n_sequential} sequential execution(s)",typeMsg="i")
             script = BashScript(folders_red, settings.code_call, settings.resources_per_call, exec_folder,
-                                max_parallel=max_parallel_execution, hosts=slurm_allocation_hostnames())
+                                max_parallel=max_parallel_execution, hosts=slurm_allocation_hostnames(), call_kwargs=call_kwargs)
             self._attach_scheduler(script, settings)
             return script
 
@@ -1244,10 +1280,10 @@ class mitim_simulation:
             if (getattr(self, "_load_balance", None) or {}).get("strategy") == "extra_points":
                 print("\t- load_balance 'extra_points' needs bash mode or a slurm array; in a standard slurm job radii just wait for the slowest one", typeMsg="w")
             print(f"\t- {code} will be executed in SLURM as standard job (cpus: {total_cores_required})",typeMsg="i")
-            return StandardSlurmScript(folders_red, settings.code_call, settings.resources_per_call, exec_folder)
+            return StandardSlurmScript(folders_red, settings.code_call, settings.resources_per_call, exec_folder, call_kwargs=call_kwargs)
 
         print(f"\t- {code} will be executed in SLURM as job array due to its size (cpus: {total_cores_required})",typeMsg="i")
-        script = ArraySlurmScript(folders_red, settings.code_call, settings.resources_per_call, exec_folder)
+        script = ArraySlurmScript(folders_red, settings.code_call, settings.resources_per_call, exec_folder, call_kwargs=call_kwargs)
         script.extra_points = self._extra_point_array_plan(script, settings)
         return script
 
@@ -1274,6 +1310,10 @@ class mitim_simulation:
             slurm_settings=resolved.sbatch,
         )
         self.simulation_job.scheduler = getattr(self, "_scheduler_to_attach", None)
+        # a repeat after missing outputs re-runs only those calls; not an array, whose --array list is fixed in the
+        # sbatch settings (its elements are re-issued one by one by the stall-rescue path instead)
+        self.simulation_job.command_for_folders = (None if isinstance(script, ArraySlurmScript)
+                                                   else lambda subset: [script.for_folders(subset).command])
         self._scheduler_to_attach = None
         self.simulation_job.srun_shim_on_refusal = bool(self.run_specifications.get("srun_shim_on_refusal", False))
         # allocation qos_cap / fallback_qos: every sbatch of this submission (array, rescues, extras) checks the cap
@@ -1296,7 +1336,25 @@ class mitim_simulation:
             check_files_in_folder=files_we_must_check,
         )
 
-    def _dispatch_blocking(self, code_executor, folders, settings):
+    def _narrow_blocking_retry(self, folders, folders_red, script, resolved, settings):
+        '''
+        The folders the "repeat once" of _dispatch_blocking re-runs: those without their outputs. When some came
+        back complete, the job is prepared again with only the others (same allocation), so the finished ones are
+        neither re-sent nor run again. Arrays and the in-allocation scheduler repeat everything, as before.
+        '''
+        job = self.simulation_job
+        missing = set(job.missing_folders(job.check_files_in_folder))
+        rerun = [(f, rel) for f, rel in zip(folders, folders_red) if rel in missing]
+        if rerun:
+            # the scratch folder is wiped going in: what the last execution left goes aside first
+            job._keep_failed_folders([rel for _, rel in rerun], settings.attempts_execution)
+        if not rerun or len(rerun) == len(folders) or job.command_for_folders is None or job.scheduler is not None:
+            return folders
+        print(f"\t* {len(folders) - len(rerun)} {settings.code.upper()} radius(es) came back complete and are kept; repeating only {len(rerun)}", typeMsg="w")
+        self._prepare_job([f for f, _ in rerun], [rel for _, rel in rerun], script.for_folders([rel for _, rel in rerun]), resolved, settings)
+        return [f for f, _ in rerun]
+
+    def _dispatch_blocking(self, code_executor, folders, settings, folders_red=None, script=None, resolved=None):
         '''
         Run now and wait. 'normal' executes the script and collects the results; 'send' only
         stages the inputs, so it keeps the scratch folder and organizes nothing.
@@ -1320,11 +1378,14 @@ class mitim_simulation:
                         )
                     break
                 except LOGtools.InteractiveTerminalError as exc:
+                    rerun = folders
                     if stash is not None and attempts < 1:
-                        _restore_staged_inputs(folders, stash)
+                        if script is not None:
+                            rerun = self._narrow_blocking_retry(folders, folders_red, script, resolved, settings)
+                        _restore_staged_inputs(folders, stash, only=rerun)
                     # Test for the input file itself: a repeat without it re-sends outputs-only folders and
                     # fails again (e.g. NEO's FileNotFoundError 'input.neo')
-                    if any(not (Path(f) / settings.input_file).exists() for f in folders):
+                    if any(not (Path(f) / settings.input_file).exists() for f in rerun):
                         raise RuntimeError(
                             f"[MITIM] {settings.code.upper()} run did not return its expected outputs and the staged "
                             f"inputs under {settings.tmpFolder} are gone; not retrying. Check {settings.tmpFolder}/mitim_farming.err "

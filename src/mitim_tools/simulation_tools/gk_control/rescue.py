@@ -144,6 +144,8 @@ class StallRescuer:
         self.cap = int(settings.get("max_resubmits_per_rho", 1))
         self.stall_enabled = bool(settings.get("enabled", False))
         self.continuation_cap = int(settings.get("max_continuations_per_rho", 0))
+        # graceful_stop_before_limit: the continuation after which no other follows carries markers.LAST_ELEMENT
+        self.mark_last = bool(settings.get("graceful_stop_before_limit", False))
         organize = getattr(sim, "kwargs_organize", None) or {}
         self.array_index_by_folder = organize.get("array_index_by_folder", {})
         self.per_folder_commands = organize.get("per_folder_commands", {})
@@ -338,10 +340,10 @@ class StallRescuer:
         if plan is None:
             return False
         text, t_tag, t_end, note = plan
-        if not self._write_remote_input(folder, text):
+        n = entry.n_continuations + 1
+        if not self._write_remote_input(folder, text, last=(n >= self.continuation_cap) if self.mark_last else None):
             return False
 
-        n = entry.n_continuations + 1
         bad_node = None
         if state is SlurmState.NODE_FAIL:
             bad_node = self._node_of_target(target) if rescuing_child else self.job.node_of(self.array_index_by_folder.get(folder))
@@ -406,9 +408,13 @@ class StallRescuer:
         text, note = _trim_time_key(text, spec, t_tag, total=t_end)
         return text, t_tag, t_end, note
 
-    def _write_remote_input(self, folder, text):
+    def _write_remote_input(self, folder, text, last=None):
+        '''last True/False also writes/removes markers.LAST_ELEMENT in the folder (None: left alone).'''
         input_file = self.sim.run_specifications.get("input_file")
         cmd = f'cat > "{self.job.folderExecution}/{folder}/{input_file}" <<\'MITIM_INPUT_EOF\'\n{text.rstrip(chr(10))}\nMITIM_INPUT_EOF'
+        if last is not None:
+            flag = f'"{self.job.folderExecution}/{folder}/{markers.LAST_ELEMENT}"'
+            cmd += f"\necho 1 > {flag}" if last else f"\nrm -f {flag}"
         try:
             self.job.execute(cmd, printYN=False)
         except Exception as e:
@@ -739,6 +745,7 @@ def rescue_interrupted_runs(sim, kwargs_run, folders, folders_red, input_file):
     # max_continuations_per_rho holds across driver links: a radius that used them all is not relaunched
     cap = int((getattr(sim, "auto_resubmit_settings", None) or {}).get("max_continuations_per_rho", 0) or 0)
     ledger = getattr(sim, "_resubmit_ledger", None) or {}
+    mark_last = bool((getattr(sim, "auto_resubmit_settings", None) or {}).get("graceful_stop_before_limit", False))
     capped = [rel for folder_sim_this, rel in zip(folders, folders_red)
               if cap and rel in found and not found[rel][3] and LedgerEntry.from_json(ledger.get(rel)).n_continuations >= cap
               and same_input(folder_sim_this, found[rel][0])]
@@ -775,6 +782,12 @@ def rescue_interrupted_runs(sim, kwargs_run, folders, folders_red, input_file):
         for f in folder_sim_this.iterdir():
             if f.name not in keep_staged:
                 f.unlink()
+        # carry_ledger_to_new_submission counts this launch as one more continuation: when it is the last one
+        # allowed, graceful_stop_before_limit applies to it. The flag travels with the staged input; an empty
+        # one overwrites a stale flag in the remote folder (only a non-empty flag counts)
+        if mark_last:
+            last = bool(cap) and LedgerEntry.from_json(ledger.get(rel)).n_continuations + 1 >= cap
+            (folder_sim_this / markers.LAST_ELEMENT).write_text("1\n" if last else "")
         # Trim the run length to what is left (the code counts steps from the restart point)
         text, remaining_msg = _trim_time_key(text, spec, done)
         if remaining_msg:

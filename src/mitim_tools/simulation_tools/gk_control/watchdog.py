@@ -17,15 +17,28 @@ class Watchdog:
                spent AND out.cgyro.time shows >= min_time a/cs.
         STOP   (scheduler extras): a request below min_time discards the case (mitim_discard.tag)
                instead. Main radii are never discarded: the evaluation needs them.
+    graceful (namelist run.graceful_stop_before_limit, main radii only): the launch after which no
+    in-place continuation follows (a non-empty markers.LAST_ELEMENT in its folder, or every launch when
+    graceful_every_launch, i.e. max_continuations_per_rho 0) drops its own mitim_stop once the job's
+    remaining wall time (squeue %L) is within max(min_margin_minutes, restart_intervals x the last
+    restart interval); the tag then reads "STOP ... reason=deadline".
     '''
 
     MANUAL, BUDGET, STOP = "manual", "budget", "stop"
 
-    def __init__(self, rho_dir, mode=None, min_time=0.0, minutes_per_call=None, template=None, guard=False):
+    GRACEFUL_DEFAULTS = {"enabled": False, "restart_intervals": 1.5, "min_margin_minutes": 10.0}
+
+    def __init__(self, rho_dir, mode=None, min_time=0.0, minutes_per_call=None, template=None, guard=False,
+                 graceful=None, graceful_every_launch=False):
         self.rho_dir = rho_dir
         self.mode = mode or self.MANUAL
         # cost guard (CostGuard): main radii only, an extra case has no target of its own
         self.guard = bool(guard) and self.mode != self.STOP
+        graceful = {**self.GRACEFUL_DEFAULTS, **(graceful or {})}
+        self.graceful = bool(graceful["enabled"]) and self.mode != self.STOP
+        self.graceful_every_launch = bool(graceful_every_launch)
+        self.graceful_intervals = float(graceful["restart_intervals"])
+        self.graceful_min_margin_s = int(float(graceful["min_margin_minutes"]) * 60)
         self.min_time = float(min_time)
         self.template = _WATCHDOG_BASH if template is None else template
         if self.mode == self.BUDGET and minutes_per_call is None:
@@ -33,13 +46,14 @@ class Watchdog:
         self.budget_s = int(float(minutes_per_call) * 60) if self.mode == self.BUDGET else 0
 
     @classmethod
-    def from_load_balance(cls, rho_dir, load_balance, mode=None, template=None, guard=False):
+    def from_load_balance(cls, rho_dir, load_balance, mode=None, template=None, guard=False, graceful=None, graceful_every_launch=False):
         '''mode None picks BUDGET when the load_balance strategy asks for it, else MANUAL.'''
         lb = load_balance or {}
         if mode is None:
             mode = cls.BUDGET if lb.get("strategy") == "wall_budget" else cls.MANUAL
         return cls(rho_dir, mode=mode, min_time=lb.get("min_time", 0.0),
-                   minutes_per_call=lb.get("minutes_per_call"), template=template, guard=guard)
+                   minutes_per_call=lb.get("minutes_per_call"), template=template, guard=guard,
+                   graceful=graceful, graceful_every_launch=graceful_every_launch)
 
     def wrap(self, cmd):
         return _ShellTemplate(self.template).substitute(
@@ -48,6 +62,9 @@ class Watchdog:
             min_time=f"{self.min_time:g}",
             discard="1" if self.mode == self.STOP else "0",
             guard="1" if self.guard else "0",
+            graceful=("2" if self.graceful_every_launch else "1") if self.graceful else "0",
+            graceful_intervals=f"{self.graceful_intervals:g}",
+            graceful_min_margin_s=self.graceful_min_margin_s,
             cgyro_cmd=cmd.rstrip("\n"),
         )
 
