@@ -16,6 +16,7 @@ from mitim_modules.portals import PORTALStools
 from mitim_modules.portals.utils import (
     PORTALSinit,
     PORTALSanalysis,
+    PORTALSrestart,
 )
 from mitim_tools.opt_tools import STRATEGYtools
 from mitim_tools.opt_tools.utils import BOgraphics
@@ -126,6 +127,11 @@ class portals(STRATEGYtools.opt_evaluator):
         define_ranges_from_profiles = self.portals_parameters["solution"]["exploration_ranges"]["define_ranges_from_profiles"]
         start_from_folder = self.portals_parameters["solution"]["exploration_ranges"]["start_from_folder"]
         reevaluate_targets = self.portals_parameters["solution"]["exploration_ranges"]["reevaluate_targets"]
+        restart_from_run = self.portals_parameters["solution"].get("restart_from_run")
+        if restart_from_run is not None:
+            restart_from_run = IOtools.expandPath(restart_from_run)
+            if start_from_folder is not None:
+                raise ValueError("[MITIM] restart_from_run and exploration_ranges.start_from_folder cannot be used together")
 
         # Multi-fidelity detection — turbulence_model / neoclassical_model may be a plain
         # string (single fidelity, as today) or an int-keyed dict (multi-fidelity). When
@@ -182,6 +188,7 @@ class portals(STRATEGYtools.opt_evaluator):
             ymax,
             ymin,
             start_from_folder=start_from_folder,
+            restart_dvs=PORTALSrestart.best_dvs(restart_from_run) if restart_from_run is not None else None,
             define_ranges_from_profiles=define_ranges_from_profiles,
             fixed_gradients=fixed_gradients,
             limits_are_relative=limits_are_relative,
@@ -202,6 +209,11 @@ class portals(STRATEGYtools.opt_evaluator):
         if start_from_folder is not None:
             self.reuseTrainingTabular(start_from_folder, self.folder, reevaluate_targets=reevaluate_targets)
 
+        # Restart from a finished run: its flux data plus its evaluations' targets recomputed with this run's parameters
+        if restart_from_run is not None:
+            PORTALSrestart.check_same_problem(restart_from_run, self)
+            PORTALSrestart.setup_surrogate_reuse(self, restart_from_run)
+
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # Ignore targets in surrogate_data.csv
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -219,7 +231,10 @@ class portals(STRATEGYtools.opt_evaluator):
         # strategy 'extra_points') are appended to Outputs/extra_points.csv; make the
         # surrogates read it unless the user pointed extrapointsFile elsewhere
         _lb = ((self.portals_parameters['transport']['options'].get('cgyro') or {}).get('run') or {}).get('load_balance') or {}
-        if _lb.get('strategy') == 'extra_points' and self.optimization_options['surrogate_options'].get('extrapointsFile') is None:
+        if _lb.get('strategy') == 'extra_points' and isinstance(self.optimization_options['surrogate_options'].get('extrapointsFile'), list):
+            self.optimization_options['surrogate_options']['extrapointsFile'].append(str(self.folder / 'Outputs' / 'extra_points.csv'))
+            print(f"\t- load_balance 'extra_points': surrogates will also train on {self.folder / 'Outputs' / 'extra_points.csv'}", typeMsg='i')
+        elif _lb.get('strategy') == 'extra_points' and self.optimization_options['surrogate_options'].get('extrapointsFile') is None:
             self.optimization_options['surrogate_options']['extrapointsFile'] = str(self.folder / 'Outputs' / 'extra_points.csv')
             print(f"\t- load_balance 'extra_points': surrogates will also train on {self.optimization_options['surrogate_options']['extrapointsFile']}", typeMsg='i')
 

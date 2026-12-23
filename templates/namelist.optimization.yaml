@@ -164,7 +164,7 @@ surrogate_options:
   stds_outside_checker: 5   # Only check for outliers when the training set has at least this many points
 
   # External data injection
-  extrapointsFile: null             # Path to a CSV with extra (X, Y) rows to add to the training set
+  extrapointsFile: null             # Path (or list of paths) to CSVs with extra (X, Y) rows to add to the training set
   extrapointsModels: null           # Path(s) to pre-trained surrogate model(s) to augment the GP
   extrapointsModelsAvoidContent: null  # Exclude models whose path contains this substring
 

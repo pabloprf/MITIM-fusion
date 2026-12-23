@@ -25,6 +25,7 @@ def initializeProblem(
     cold_start=False,
     fixed_gradients=None,
     start_from_folder=None,
+    restart_dvs=None,
     define_ranges_from_profiles=None,
     seedInitial=None,
     checkForSpecies=True,
@@ -171,9 +172,12 @@ def initializeProblem(
     for name in portals_fun.portals_parameters["solution"]["predicted_channels"]:
         dictCPs_base[name] = portals_fun.powerstate.update_var(name, var=None)[0, :]
 
-    # Maybe it was provided from earlier run
+    # Maybe it was provided from earlier run (start_from_folder: its best by residual; restart_dvs: gradients given)
     if start_from_folder is not None:
         dictCPs_base = grabPrevious(start_from_folder, dictCPs_base)
+    if restart_dvs is not None:
+        dictCPs_base = graft_dvs(dictCPs_base, restart_dvs)
+    if (start_from_folder is not None) or (restart_dvs is not None):
         for name in portals_fun.portals_parameters["solution"]["predicted_channels"]:
             _ = portals_fun.powerstate.update_var(
                 name, var=dictCPs_base[name].unsqueeze(0)
@@ -455,13 +459,18 @@ def grabPrevious(foldermitim, dictCPs_base):
         typeMsg="i",
     )
 
+    return graft_dvs(dictCPs_base, dvs_dict)
+
+
+def graft_dvs(dictCPs_base, dvs_dict):
+    '''
+    Gradients at the control points (dictCPs_base[channel][1:]) replaced by the DVs aL<channel>_<i> found in dvs_dict
+    '''
     for ikey in dictCPs_base:
         for ir in range(len(dictCPs_base[ikey]) - 1):
             ikey_mod = f"aL{ikey}_{ir+1}"
-            try:
+            if ikey_mod in dvs_dict:
                 dictCPs_base[ikey][ir + 1] = dvs_dict[ikey_mod]
-            except:
-                pass
 
     return dictCPs_base
 

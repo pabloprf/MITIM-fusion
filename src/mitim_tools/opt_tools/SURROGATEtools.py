@@ -113,8 +113,11 @@ class surrogate_model:
 
             print(f"\t* Requested extension of training set by points in file {self.surrogate_options['extrapointsFile']}")
 
-            # The file may not exist yet (e.g. extra points harvested during the run): nothing to add
-            df = pd.read_csv(self.surrogate_options["extrapointsFile"]) if Path(self.surrogate_options["extrapointsFile"]).exists() else pd.DataFrame(columns=['Model'])
+            # One file or a list of them; a file may not exist yet (e.g. extra points harvested during the run): nothing to add
+            files = self.surrogate_options["extrapointsFile"]
+            files = files if isinstance(files, (list, tuple)) else [files]
+            dfs = [pd.read_csv(f) for f in files if Path(f).exists()]
+            df = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame(columns=['Model'])
             df_model = df[df['Model'] == self.output]
 
             if len(df_model) == 0:
