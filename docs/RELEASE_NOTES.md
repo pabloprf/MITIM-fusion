@@ -27,6 +27,10 @@ DESCRIPTION
 *   📏 **PORTALS-CGYRO options by radius.** `transport.options.cgyro.run.extraOptions_radial` selects radii by position
     (`"roa>=0.85": {MAX_TIME: 300}`; `roa` or `rho`, with `>=`, `<=`, `>`, `<`) and gives them their own CGYRO options, e.g. a
     shorter run or a larger radial box at the edge. A value of `extraOptions` can also be a list with one value per radius.
+*   🔁 **PORTALS restart from a finished run.** `solution.restart_from_run: <folder>` restarts from a finished run (e.g. after
+    changing heating or Zeff). It seeds with the gradients of its best evaluation by Ricci metric, reuses its flux surrogate
+    data, and recomputes the targets of its evaluations with the new `input.gacode`, so the target surrogates do not start
+    from a single point; `initial_training` is 1. Example: `tests/capability_tests/portals_07_restart_from_run.py`.
 
 ### Bug Fixes
 

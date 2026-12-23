@@ -70,6 +70,20 @@ solution:
     # DEPCRECATED, #TODO: REMOVE
     fixed_gradients: null
 
+  # Restart from a finished PORTALS run (its folder), e.g. after changing engineering parameters (heating, Zeff,
+  # impurity content) in the new input.gacode. Same predicted_channels and radii (predicted_roa or predicted_rho, as
+  # given) as that run are required. It:
+  #   - seeds with the gradients of its best evaluation by Ricci metric, grafted at the control points of the new
+  #     input.gacode (everything else in the new input.gacode is kept)
+  #   - trains the flux surrogates also on its Outputs/surrogate_data.csv
+  #   - recomputes the targets of all its evaluations with the new input.gacode (target model only, no transport;
+  #     needs target_evaluator_method "powerstate"), so the target surrogates do not start from a single point
+  #   - sets initial_training to 1 (the seed)
+  # The points go to Outputs/restart_from_run_points.csv, together with the flux points of any extrapointsFile given
+  # (its target points are dropped, as they belong to other parameters). Not compatible with
+  # exploration_ranges.start_from_folder or multi-fidelity runs.
+  restart_from_run: null
+
   # If False, remove full model folder after evaluation, to avoid carrying large folders (e.g. in MAESTRO runs)
   keep_full_model_folder: true
 
